@@ -122,15 +122,10 @@ def encode_channel_open_response(request_id: int) -> bytes:
     return encode_header(len(body), 0) + bytes(body)
 
 
-def encode_channel_close(sequence: int, server_channel_id: int = 0) -> bytes:
-    """Encode an END (channel close) binary packet.
-
-    server_channel_id: the device-assigned ID for the channel to close.
-    Included as request_id in the header so the device can identify which
-    channel is being closed and release its associated session state.
-    """
-    body = struct.pack("<H", MessageType.END) + struct.pack("<H", sequence)
-    return encode_header(len(body), server_channel_id) + bytes(body)
+def encode_channel_close(server_channel_id: int) -> bytes:
+    """Close a channel via the management handle, as in the app capture."""
+    body = struct.pack("<HHIH", MessageType.END, 3, 2, server_channel_id)
+    return encode_header(len(body)) + body
 
 
 def parse_command_response(body: bytes) -> tuple[int, int, int]:
@@ -368,6 +363,7 @@ def encode_video_config_resp(
     callee: str,
     rtpc2_req_id: int,
     timestamp: int,
+    prefix: int = 0x1860,
 ) -> bytes:
     """Encode video config response (6018 prefix, action 0x001A).
 
@@ -383,7 +379,7 @@ def encode_video_config_resp(
     extra += struct.pack("<H", rtpc2_req_id)
     extra += bytes(18)  # 18 trailing zeros (vs resolution+fps in original)
     return _build_ctpp_video_msg(
-        prefix=0x1860,
+        prefix=prefix,
         timestamp=timestamp,
         action=ACTION_VIDEO_CONFIG,
         flags=0x0011,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import contextlib
 import io
 import logging
@@ -195,7 +196,7 @@ class RtpReceiver:
         """
         self._tcp_audio_write = write
 
-    async def start_control(self) -> int:
+    async def start_control(self, local_port: int = 0) -> int:
         """Open UDP socket and send 2 discovery packets.
 
         Call this right after UDPM opens so the device learns our UDP
@@ -204,10 +205,17 @@ class RtpReceiver:
         Returns the local port bound.
         """
         loop = asyncio.get_running_loop()
-        self._transport, self._protocol = await loop.create_datagram_endpoint(
-            lambda: _UdpProtocol(self),
-            remote_addr=(self._host, self._port),
-        )
+        try:
+            self._transport, self._protocol = await loop.create_datagram_endpoint(
+                lambda: _UdpProtocol(self), remote_addr=(self._host, self._port),
+                local_addr=("0.0.0.0", local_port) if local_port else None,
+            )
+        except OSError as err:
+            if not local_port or err.errno != errno.EADDRINUSE:
+                raise
+            self._transport, self._protocol = await loop.create_datagram_endpoint(
+                lambda: _UdpProtocol(self), remote_addr=(self._host, self._port),
+            )
         local_addr = self._transport.get_extra_info("sockname")
         actual_port = local_addr[1] if local_addr else 0
         self._running = True

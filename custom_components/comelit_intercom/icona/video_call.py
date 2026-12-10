@@ -26,6 +26,7 @@ from .protocol import (
     encode_rtpc2_ready,
     encode_rtpc_link,
     encode_video_config,
+    encode_video_config_resp,
 )
 from .rtp_receiver import RtpReceiver
 from .rtsp_server import LocalRtspServer
@@ -96,6 +97,7 @@ class VideoCallSession:
         # call (issue #49, docs/PROTOCOL.md §10): no HANGUP/ZERO before peer/accept,
         # and device requests are ACKed in the request's own tag.
         self._is_6741w = device_model == "MSVF"
+        self.local_udp_port = 0
         self._config = config
         self._auto_timeout = auto_timeout
         self._snapshot_only = snapshot_only
@@ -232,6 +234,8 @@ class VideoCallSession:
                     await client.send_binary(
                         ctpp, encode_call_response_ack(our_addr, entrance_addr, ack_ts)
                     )
+                    if (ack_ts & 0xFFFF) == (call_counter & 0xFFFF):
+                        return (ack_ts & 0xFF000000) | (call_counter & 0xFFFFFF)
                     return call_counter
                 call_counter += _CTR_INCR_BYTE5
                 await client.send_binary(
@@ -243,7 +247,7 @@ class VideoCallSession:
                 continue
         return call_counter
 
-    async def start(self) -> RtpReceiver:
+    async def start(self, local_udp_port: int = 0) -> RtpReceiver:
         """Execute the full TCP signaling sequence and start UDP receiver.
 
         The signaling flow matches the real Android app (from PCAP analysis):
@@ -377,7 +381,10 @@ class VideoCallSession:
             # the device doesn't time out during the codec exchange / RTPC setup
             # (which can take 10+ seconds). The PCAP shows keepalives sent
             # throughout the entire session, not just after video starts.
-            await receiver.start_control()
+            if self._is_6741w:
+                self.local_udp_port = await receiver.start_control(local_udp_port)
+            else:
+                await receiver.start_control()
             receiver.start_keepalive()
 
             # Step 5: Wait for device ACK of call init, then send codec msg
@@ -519,6 +526,11 @@ class VideoCallSession:
             )
             self._active = True
 
+            if self._is_6741w:
+                await self._send_answer_sequence(
+                    client, ctpp, our_addr, entrance_addr, apt_addr, call_counter, media_req_id,
+                )
+
             # Step 10d: Readiness gate — wait until the first real NAL has
             # been queued before reporting the session as ready.  Without
             # this, `Video ready in 1.5s` logs before a single video packet
@@ -535,21 +547,18 @@ class VideoCallSession:
                     "TCP" if receiver.tcp_media_packet_count else "UDP",
                 )
 
-            # Step 10e: Answer sequence — only runs AFTER video is flowing
-            # so it cannot delay the first frame.  Fires 0x1840/0x0070 which
-            # the device needs to transition into the "call answered" state;
-            # audio RTPC follows at the next renewal cycle.
-            self._answer_task = asyncio.create_task(
-                self._run_answer_sequence(
-                    client,
-                    ctpp,
-                    our_addr,
-                    entrance_addr,
-                    apt_addr,
-                    call_counter,
-                    media_req_id,
+            if not self._is_6741w:
+                self._answer_task = asyncio.create_task(
+                    self._run_answer_sequence(
+                        client,
+                        ctpp,
+                        our_addr,
+                        entrance_addr,
+                        apt_addr,
+                        call_counter,
+                        media_req_id,
+                    )
                 )
-            )
 
             if is_verbose_logging():
                 _LOGGER.debug(
@@ -618,23 +627,44 @@ class VideoCallSession:
                 + our_addr.encode("ascii") + b"\x00"
                 + entrance_addr.encode("ascii") + b"\x00\x00"
             )
+            messages = [release]
+            audio = self._client.get_channel("RTPC")
+            video = self._client.get_channel("RTPC2")
+            if audio and video:
+                # The official client closes its media handles, sends RELEASE,
+                # withdraws both offers, then finishes the CTP call with FIN.
+                for name in ("RTPC", "RTPC2", "UDPM"):
+                    with contextlib.suppress(Exception):
+                        await self._client.close_channel(name)
+                for step in range(1, 4):
+                    # Only the local sequence byte advances.
+                    seq = ((counter >> 16) + step) & 0xFF
+                    ts = (counter & 0xFF00FFFF) | (seq << 16)
+                    if step == 1:
+                        messages.append(encode_rtpc_link(our_addr, entrance_addr, audio.server_channel_id, ts, refresh=True))
+                    elif step == 2:
+                        messages.append(encode_video_config_resp(our_addr, entrance_addr, video.server_channel_id, ts, prefix=0x1840))
+                    else:
+                        messages.append(encode_answer_peer(our_addr, entrance_addr, ts, renewal=True))
             with contextlib.suppress(Exception):
-                async with asyncio.timeout(0.5):
-                    await self._client.send_binary(ctpp, release)
-                    tag = (counter ^ 0x80) & 0xFFFF
-                    sequence = ((counter >> 16) + 1) & 0xFF
-                    trailer = release[-24:-20] + release[-10:] + release[-20:-10]
-                    while (reply := await self._client.read_response(ctpp, timeout=0.25)) is not None:
-                        if self._is_call_ack(reply, tag, sequence, trailer):
-                            _LOGGER.debug("Comelit panel acknowledged call release")
-                            break
-                        if self._on_ring is not None and len(reply) >= 8:
-                            prefix = struct.unpack_from("<H", reply)[0]
-                            event = struct.unpack_from(">H", reply, 6)[0]
-                            if prefix == PREFIX_CALL_INIT or (
-                                prefix == PREFIX_VIP_EVENT and event == ACTION_IN_ALERTING
-                            ):
-                                self._forward_ring(reply)
+                async with asyncio.timeout(1.0):
+                    for message in messages:
+                        await self._client.send_binary(ctpp, message)
+                        tag = struct.unpack_from("<H", message, 2)[0] ^ 0x80
+                        sequence = (message[4] + 1) & 0xFF
+                        trailer = message[-24:-20] + message[-10:] + message[-20:-10]
+                        while (reply := await self._client.read_response(ctpp, timeout=0.15)) is not None:
+                            if self._is_call_ack(reply, tag, sequence, trailer):
+                                if message is release:
+                                    _LOGGER.debug("Comelit panel acknowledged call release")
+                                break
+                            if self._on_ring is not None and len(reply) >= 8:
+                                prefix = struct.unpack_from("<H", reply)[0]
+                                event = struct.unpack_from(">H", reply, 6)[0]
+                                if prefix == PREFIX_CALL_INIT or (
+                                    prefix == PREFIX_VIP_EVENT and event == ACTION_IN_ALERTING
+                                ):
+                                    self._forward_ring(reply)
 
         receiver, self._rtp_receiver = self._rtp_receiver, None
         if receiver:

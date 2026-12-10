@@ -43,7 +43,6 @@ class IconaBridgeClient:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._request_id = 8000 + int(asyncio.get_event_loop().time() * 10) % 1000
-        self._sequence = 0
         self._channels: dict[str, Channel] = {}
         self._receive_task: asyncio.Task | None = None
         self._callbacks: dict[int, asyncio.Future] = {}
@@ -340,11 +339,6 @@ class IconaBridgeClient:
         self._request_id += 1
         return self._request_id
 
-    def _next_sequence(self) -> int:
-        """Return the next sequence number, advancing by 2 (client uses even numbers)."""
-        self._sequence += 1
-        return self._sequence
-
     async def open_channel(
         self,
         name: str,
@@ -393,16 +387,12 @@ class IconaBridgeClient:
     async def close_channel(self, name: str) -> None:
         """Close a named channel.
 
-        Sends an END packet to the device using the channel's server_channel_id
-        as request_id so the device releases its associated session state (e.g.
-        CTPP VIP registration). Removes the channel from the local registry
-        before sending so the channel is always cleaned up even if send fails.
+        Only the opener initiates closure. The dispatcher acknowledges the
+        panel's END for device-initiated channels.
         """
         channel = self._channels.pop(name, None)
-        if channel is None:
-            return
-        seq = self._next_sequence()
-        await self._send(encode_channel_close(seq, channel.server_channel_id))
+        if channel is not None and channel.is_open and channel.request_id:
+            await self._send(encode_channel_close(channel.server_channel_id))
 
     async def send_json(self, channel: Channel, msg: dict) -> dict:
         """Send a JSON message on a channel and wait for JSON response.

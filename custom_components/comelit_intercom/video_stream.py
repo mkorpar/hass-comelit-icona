@@ -80,6 +80,7 @@ class ComelitStreamManager:
         self._idle_task: asyncio.Task | None = None
         self._last_use = 0.0
         self._last_video_recovery = float("-inf")
+        self._msvf_udp_port = 0
         # Loop time of the last live-view (stream_source) request — distinct
         # from _last_use (which snapshots also bump). Used to avoid dropping a
         # snapshot-only preview call out from under a concurrent live viewer.
@@ -258,7 +259,11 @@ class ComelitStreamManager:
                 on_ring=on_ring,
                 device_model=self._coordinator.server_info.get("model", ""),
             )
-            await self._session.start()
+            try:
+                await self._session.start(local_udp_port=self._msvf_udp_port)
+            finally:
+                if self._session.local_udp_port:
+                    self._msvf_udp_port = self._session.local_udp_port
         self._server.mark_ready()
         self._entrance = entrance
         _LOGGER.info("Live video call started to entrance %s", entrance)

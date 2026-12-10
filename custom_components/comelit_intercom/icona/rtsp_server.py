@@ -409,6 +409,15 @@ class LocalRtspServer:
         # Per-client state — independent of every other connection
         client = _TcpClient(writer=writer)
         registered = False
+        prepare_task: asyncio.Task | None = None
+
+        async def prepare() -> None:
+            try:
+                await self._prepare_video()
+            except Exception:
+                # Wake the RTSP reader so the client can reconnect after a
+                # failed call negotiation. Cancellation is normal on close.
+                writer.close()
 
         try:
             while self._running:
@@ -442,12 +451,9 @@ class LocalRtspServer:
                 if method in ("DESCRIBE", "PLAY") and writer not in self._viewers:
                     self._viewers.add(writer)
                     if self._prepare_video is not None:
-                        try:
-                            await self._prepare_video()
-                        except Exception:
-                            writer.write(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
-                            await writer.drain()
-                            break
+                        # Return SDP immediately. Register PLAY before the panel
+                        # emits its first keyframe, including on a slow reopen.
+                        prepare_task = asyncio.create_task(prepare())
 
                 if method == "OPTIONS":
                     self._send(
@@ -490,7 +496,7 @@ class LocalRtspServer:
                     # Waiting inside PLAY (up to 10 s) keeps the worker in
                     # its connect phase, so when video becomes ready it
                     # transitions directly to reading frames.
-                    if not self._ready_event.is_set():
+                    if prepare_task is None and not self._ready_event.is_set():
                         if is_verbose_logging():
                             _LOGGER.debug(
                                 "PLAY from %s waiting for video readiness",
@@ -537,6 +543,10 @@ class LocalRtspServer:
             if is_verbose_logging():
                 _LOGGER.debug("RTSP client error", exc_info=True)
         finally:
+            if prepare_task is not None:
+                prepare_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await prepare_task
             if registered:
                 with contextlib.suppress(ValueError):
                     self._active_clients.remove(client)
