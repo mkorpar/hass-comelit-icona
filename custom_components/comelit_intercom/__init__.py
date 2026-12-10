@@ -21,6 +21,7 @@ from .icona.const import (
     set_audio_enabled,
     set_verbose_logging,
 )
+from .ring_history import RingHistory, register_history
 from .test_service import SERVICE_TEST_CONNECTION, async_setup_test_service
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,6 +65,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
 
     # Store the coordinator on the config entry (modern runtime_data pattern)
     entry.runtime_data = coordinator
+    coordinator.ring_history = RingHistory(hass, entry, coordinator)
+    register_history(hass)
 
     events_manager = ComelitEventsManager(hass, entry, coordinator)
     coordinator.events_manager = events_manager

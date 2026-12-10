@@ -87,3 +87,14 @@ test_get_config:
       example: "0123456789abcdef0123456789abcdef"
       selector:
         text:
+
+ring_history:
+  name: Ring detection history
+  description: Return the last stored doorbell detections and screenshots for a Comelit camera.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          domain: camera
+          integration: comelit_intercom

@@ -145,19 +145,16 @@ class ComelitEventsManager:
         vip = self.coordinator.vip_config or {}
         apt = vip.get("apt-address", "")
         sub = vip.get("apt-subaddress", 0)
-        # In local detection-only mode acknowledge and report the ring without
-        # starting a preview call. Preserve configured notification previews
-        # and explicit auto-answer.
-        preview_or_answer = self.entry.options.get(
-            CONF_ENABLE_NOTIFICATIONS, True
-        ) or self.entry.options.get(CONF_AUTO_ANSWER, False)
+        # The ring sensor owns the timed camera preview. Only explicit
+        # auto-answer takes over the panel's inbound signaling here.
+        auto_answer = self.entry.options.get(CONF_AUTO_ANSWER, False)
         listener = VipEventListener(
             client,
             apt,
             sub,
             self._handle_ring,
             init_ts=self.coordinator.ctpp_init_ts,
-            on_inbound_ring=self.coordinator._on_inbound_ring if preview_or_answer else None,
+            on_inbound_ring=self.coordinator._on_inbound_ring if auto_answer else None,
         )
         try:
             await listener.start()

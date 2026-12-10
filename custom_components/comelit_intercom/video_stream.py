@@ -78,6 +78,8 @@ class ComelitStreamManager:
         self._requested_entrance: str | None = None
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
+        self._ring_preview: VideoCallSession | None = None
+        self._answered_session: VideoCallSession | None = None
         self._last_use = 0.0
         self._last_video_recovery = float("-inf")
         self._msvf_udp_port = 0
@@ -162,6 +164,7 @@ class ComelitStreamManager:
                 session is not None
                 and self._session is session
                 and self._server is server
+                and session is not self._ring_preview
                 and server.viewer_count == 0
             ):
                 await self._stop_session("last RTSP viewer disconnected")
@@ -335,6 +338,8 @@ class ComelitStreamManager:
                             await events.async_resume_local()
                     return False
                 self._session = session
+                if not preview_only:
+                    self._answered_session = session
 
             self._server.mark_ready()
             self._entrance = entrance
@@ -359,7 +364,36 @@ class ComelitStreamManager:
         """Start microphone audio for the active intercom call."""
         async with self._lock:
             session = self._session
-            return session is not None and session.start_talkback()
+            if session is None or not session.start_talkback():
+                return False
+            self._answered_session = session
+            self._ring_preview = None
+            return True
+
+    async def async_ring_image(self, entrance: str, deadline: float) -> bytes | None:
+        async with self._lock:
+            try:
+                await self._ensure(entrance)
+            except BaseException:
+                if not self.session_active:
+                    await self._stop_session("ring preview setup ended")
+                raise
+            session = self._session
+            if session is None:
+                return None
+            if session is not self._answered_session:
+                self._ring_preview = session
+                self._coordinator.entry.async_create_background_task(
+                    self.hass, self._expire_ring_preview(session, deadline), "comelit-ring-expiry"
+                )
+            receiver = session.rtp_receiver
+        return await receiver.get_jpeg_frame(timeout=_SNAPSHOT_TIMEOUT) if receiver else None
+
+    async def _expire_ring_preview(self, session: VideoCallSession, deadline: float) -> None:
+        await asyncio.sleep(max(0, deadline - self.hass.loop.time()))
+        async with self._lock:
+            if self._session is session and self._ring_preview is session:
+                await self._stop_session("unanswered ring expired")
 
     async def async_grab_snapshot(self) -> bytes | None:
         """Grab one JPEG from the currently-active session's receiver.
@@ -410,6 +444,8 @@ class ComelitStreamManager:
             await self._stop_session("on-ring snapshot done")
 
     async def _stop_session(self, reason: str = "", resume_listener: bool = True) -> None:
+        self._ring_preview = None
+        self._answered_session = None
         idle_task, self._idle_task = self._idle_task, None
         if idle_task is not None and idle_task is not asyncio.current_task():
             idle_task.cancel()
