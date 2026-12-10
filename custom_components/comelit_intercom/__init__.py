@@ -12,7 +12,6 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import (
     CONF_ENABLE_AUDIO,
-    CONF_ENABLE_NOTIFICATIONS,
     CONF_VERBOSE_LOGGING,
     DOMAIN,
 )
@@ -66,17 +65,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
     # Store the coordinator on the config entry (modern runtime_data pattern)
     entry.runtime_data = coordinator
 
-    # Optional: real-time doorbell/ring events. Local (the single shared CTPP
-    # registration) is primary; Comelit cloud push (FCM) is the automatic
-    # fallback. Enabled by default; disable via the options flow.
-    if entry.options.get(CONF_ENABLE_NOTIFICATIONS, True):
-        events_manager = ComelitEventsManager(hass, entry, coordinator)
-        coordinator.events_manager = events_manager
-        # Start the source monitor + FCM fallback. The local VIP listener is
-        # attached by the coordinator once the shared CTPP connection is up.
-        entry.async_create_background_task(
-            hass, events_manager.async_start(), "comelit_events_start"
-        )
+    events_manager = ComelitEventsManager(hass, entry, coordinator)
+    coordinator.events_manager = events_manager
+    # Start the source monitor + FCM fallback. The local VIP listener is
+    # attached by the coordinator once the shared CTPP connection is up.
+    entry.async_create_background_task(
+        hass, events_manager.async_start(), "comelit_events_start"
+    )
 
     # Bring up the single shared, persistent, authenticated ICONA connection
     # (the sole owner of the ViP CTPP registration). This also attaches the

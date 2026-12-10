@@ -21,6 +21,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
+    CONF_AUTO_ANSWER,
+    CONF_ENABLE_NOTIFICATIONS,
     DOMAIN,
     EVENT_DOORBELL,
 )
@@ -108,12 +110,13 @@ class ComelitEventsManager:
         have happened by the time this runs.
         """
         # Cloud manager is created now but only started as a fallback.
-        self._fcm = ComelitPushManager(
-            self.hass,
-            self.entry,
-            lambda: self.coordinator.vip_config,
-            on_ring=self._handle_ring,
-        )
+        if self.entry.options.get(CONF_ENABLE_NOTIFICATIONS, True):
+            self._fcm = ComelitPushManager(
+                self.hass,
+                self.entry,
+                lambda: self.coordinator.vip_config,
+                on_ring=self._handle_ring,
+            )
 
         self._monitor = self.entry.async_create_background_task(
             self.hass, self._monitor_loop(), "comelit_events_monitor"
@@ -142,20 +145,19 @@ class ComelitEventsManager:
         vip = self.coordinator.vip_config or {}
         apt = vip.get("apt-address", "")
         sub = vip.get("apt-subaddress", 0)
-        # Always wire the inbound hook: on every ring the coordinator runs the
-        # inbound (preview) sequence to grab a *fresh* snapshot from the panel —
-        # the same handshake the wall monitor does to show the caller. Whether
-        # it then stays connected for two-way audio is gated by `auto_answer`
-        # inside the coordinator; with auto_answer off it grabs the frame and
-        # hangs up. (The listener suppresses its own ring ACK in inbound mode so
-        # it doesn't race the sequence's ACKs; the ring event still fires.)
+        # In local detection-only mode acknowledge and report the ring without
+        # starting a preview call. Preserve configured notification previews
+        # and explicit auto-answer.
+        preview_or_answer = self.entry.options.get(
+            CONF_ENABLE_NOTIFICATIONS, True
+        ) or self.entry.options.get(CONF_AUTO_ANSWER, False)
         listener = VipEventListener(
             client,
             apt,
             sub,
             self._handle_ring,
             init_ts=self.coordinator.ctpp_init_ts,
-            on_inbound_ring=self.coordinator._on_inbound_ring,
+            on_inbound_ring=self.coordinator._on_inbound_ring if preview_or_answer else None,
         )
         try:
             await listener.start()

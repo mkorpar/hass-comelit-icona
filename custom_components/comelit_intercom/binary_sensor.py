@@ -85,8 +85,10 @@ class ComelitRingingSensor(BinarySensorEntity):
         )
 
     @callback
-    def _handle_ring(self, _payload: dict) -> None:
+    def _handle_ring(self, payload: dict) -> None:
         """Turn on and schedule auto-off."""
+        if payload.get("event_type", "ring") != "ring":
+            return
         self._attr_is_on = True
         self.async_write_ha_state()
         if self._cancel_off is not None:
