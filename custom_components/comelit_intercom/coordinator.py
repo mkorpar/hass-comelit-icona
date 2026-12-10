@@ -886,6 +886,14 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not door:
             raise Exception(f"Door '{door_name}' not found")
 
+        if (
+            self.server_info.get("model") == "MSVF"
+            and self.server_info.get("version") == "2.1.4"
+            and self._is_peer_door(door)
+            and await self.stream.async_unlock_live_entrance(door)
+        ):
+            return
+
         # Peer/TAP doors (1456S/6741W): prefer the shared held CTPP so we don't
         # open a second, short-lived CTPP registration (issue #64). Fall back to
         # the legacy short-lived client if the shared connection isn't up or the

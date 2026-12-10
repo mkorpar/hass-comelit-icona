@@ -117,6 +117,7 @@ class VideoCallSession:
         self._answer_task: asyncio.Task | None = None
         self._active = False
         self._outbound_call: tuple[Channel, str, str] | None = None
+        self._pending_door_ack: tuple[int, int, bytes, asyncio.Future[None]] | None = None
         # The panel's RTPC channel is the destination for microphone audio.
         self._device_rtpc_req_id: int = 0
         self._talkback_started = False
@@ -773,7 +774,7 @@ class VideoCallSession:
                             call_counter,
                         )
                 elif msg_type == 0x1800:
-                    pass  # device ACK — no response needed
+                    self._match_door_ack(resp)
                 elif is_verbose_logging():
                     _LOGGER.debug(
                         "CTPP monitor: unexpected type=0x%04X (%d bytes)",
@@ -1334,38 +1335,51 @@ class VideoCallSession:
         except Exception:
             _LOGGER.debug("TCP inbound media router error", exc_info=True)
 
-    async def async_open_door_on_ctpp(
-        self,
-        our_addr: str,
-        entrance_addr: str,
-        relay_index: int,
-        apt_addr: str | None = None,
-    ) -> None:
-        """Open a door by sending 0x1840/0x000D on the active video CTPP channel.
+    def _match_door_ack(self, response: bytes) -> None:
+        pending = self._pending_door_ack
+        if pending is None:
+            return
+        tag, sequence, addresses, future = pending
+        if (
+            len(response) == 32
+            and response[6:8] == b"\x00\x00"
+            and struct.unpack_from("<H", response, 2)[0] == tag
+            and response[5] == sequence
+            and response[8:] == addresses
+            and not future.done()
+        ):
+            future.set_result(None)
 
-        PCAP-verified: the Android app sends this single message on the existing
-        video CTPP channel — no separate channel open, no 6-step sequence.
-        The device ACKs with 0x1800/0x0000 and the relay activates.
-        """
-        ctpp = self._client.get_channel("CTPP")
-        if ctpp is None or not self._active:
-            raise RuntimeError("No active video CTPP channel")
-        async with self._ctpp_lock:
-            self._call_counter += _CTR_INCR_BYTE4
-            payload = encode_door_open_during_video(
-                our_addr,
-                entrance_addr,
-                self._call_counter,
-                relay_index,
-                apt_addr=apt_addr,
-            )
-            await self._client.send_binary(ctpp, payload)
-        if is_verbose_logging():
-            _LOGGER.info(
-                "Door open sent on video CTPP (relay=%d, counter=0x%08X)",
-                relay_index,
-                self._call_counter,
-            )
+    async def async_open_door_on_ctpp(self, relay_index: int) -> bool:
+        """Open the current 6741W entrance and wait for its CTPP acknowledgement."""
+        if self._outbound_call is None or not self._active:
+            return False
+        ctpp, our_addr, entrance = self._outbound_call
+        future = asyncio.get_running_loop().create_future()
+        try:
+            async with self._ctpp_lock:
+                self._call_counter = (self._call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+                counter = self._call_counter
+                # The 6741W 2.1.4 iPhone capture uses the entrance in both
+                # destination fields, including the CTPP address trailer.
+                payload = encode_door_open_during_video(
+                    our_addr, entrance, counter, relay_index, apt_addr=entrance
+                )
+                self._pending_door_ack = (
+                    (counter ^ 0x80) & 0xFFFF,
+                    ((counter >> 16) + 1) & 0xFF,
+                    payload[24:28] + payload[38:48] + payload[28:38],
+                    future,
+                )
+                await self._client.send_binary(ctpp, payload)
+            await asyncio.wait_for(future, timeout=3.0)
+        except TimeoutError as err:
+            # The relay may already have fired. Let the caller see the failure
+            # without issuing another unlock on a different channel.
+            raise VideoCallError("The panel did not acknowledge the entrance unlock") from err
+        finally:
+            self._pending_door_ack = None
+        return True
 
     async def _auto_timeout_loop(self) -> None:
         """Automatically stop the session after VIDEO_SESSION_TIMEOUT."""

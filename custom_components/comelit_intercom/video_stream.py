@@ -331,6 +331,14 @@ class ComelitStreamManager:
             )
             return True
 
+    async def async_unlock_live_entrance(self, door: dict) -> bool:
+        """Use the active outbound call for its matching entrance lock."""
+        async with self._lock:
+            session = self._session
+            if session is None or not session.active or self._entrance != door.get("apt-address"):
+                return False
+            return await session.async_open_door_on_ctpp(int(door["output-index"]))
+
     async def async_answer_inbound(self) -> bool:
         """Start microphone audio for the active intercom call."""
         async with self._lock:
