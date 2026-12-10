@@ -1,24 +1,15 @@
-"""Button platform for the Comelit intercom.
-
-Exposes an "Answer doorbell" button that starts two-way audio (TX) for an
-active inbound call. The inbound call itself is answered automatically when
-the device rings (see coordinator.async_start_inbound_video); pressing this
-button opens the microphone path so the visitor can hear us.
-"""
+"""Button platform for talkback on the active Comelit intercom call."""
 
 from __future__ import annotations
-
-import logging
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-
-_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -32,7 +23,7 @@ async def async_setup_entry(
 
 
 class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
-    """Button to answer an active inbound doorbell call with two-way audio."""
+    """Enable two-way audio on the active intercom call."""
 
     _attr_name = "Answer doorbell"
 
@@ -42,9 +33,6 @@ class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
         self._attr_unique_id = f"{coordinator.entry.unique_id}_answer_doorbell"
 
     async def async_press(self) -> None:
-        """Start two-way audio for the active inbound call."""
-        _LOGGER.info("Answering doorbell — starting audio")
-        try:
-            await self.coordinator.async_answer_inbound()
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Failed to answer doorbell")
+        """Enable the microphone path on the current video call."""
+        if not await self.coordinator.async_answer_inbound():
+            raise HomeAssistantError("Intercom audio is unavailable. Open the live view first.")

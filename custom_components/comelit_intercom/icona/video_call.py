@@ -117,9 +117,9 @@ class VideoCallSession:
         self._answer_task: asyncio.Task | None = None
         self._active = False
         self._outbound_call: tuple[Channel, str, str] | None = None
-        # req_id of the device's own RTPC channel (set during inbound answer);
-        # used to target outbound PCMA audio frames back to the device.
+        # The panel's RTPC channel is the destination for microphone audio.
         self._device_rtpc_req_id: int = 0
+        self._talkback_started = False
         # True when this session opened CTPP itself (notifications OFF).
         # False when reusing the coordinator-opened channel (notifications ON).
         # Determines whether _cleanup removes CTPP/CSPB from the client registry.
@@ -224,6 +224,14 @@ class VideoCallSession:
             msg_type = struct.unpack_from("<H", resp, 0)[0]
             action = struct.unpack_from(">H", resp, 6)[0] if len(resp) >= 8 else 0
             if msg_type in (0x1840, 0x1860) and action == 0x000A:
+                if self._is_6741w:
+                    # An ACK reflects the panel's call tag, not our sequence.
+                    device_ts = struct.unpack_from("<I", resp, 2)[0]
+                    ack_ts = device_request_ack_timestamp(device_ts, has_payload=True)
+                    await client.send_binary(
+                        ctpp, encode_call_response_ack(our_addr, entrance_addr, ack_ts)
+                    )
+                    return call_counter
                 call_counter += _CTR_INCR_BYTE5
                 await client.send_binary(
                     ctpp,
@@ -361,6 +369,7 @@ class VideoCallSession:
                     rtsp_server.audio_queue,
                     rtp_queue=rtsp_server.rtp_queue,
                 )
+                receiver.attach_backchannel_queue(rtsp_server.backchannel_queue)
 
             # Open UDP socket + send 2 discovery packets so the device knows
             # our UDP port before video config. Start keepalive immediately so
@@ -452,6 +461,7 @@ class VideoCallSession:
             # Wait for device to open its own RTPC channel
             try:
                 await asyncio.wait_for(device_rtpc.open_event.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
+                self._device_rtpc_req_id = device_rtpc.server_channel_id
                 if is_verbose_logging():
                     _LOGGER.debug("Device opened RTPC: 0x%04X", device_rtpc.server_channel_id)
             except TimeoutError:
@@ -581,6 +591,8 @@ class VideoCallSession:
         freeze the event loop for 30-40s (observed on Python 3.14/aarch64).
         """
         self._active = False
+        self._device_rtpc_req_id = 0
+        self._talkback_started = False
 
         for task_attr in (
             "_timeout_task", "_answer_task", "_tcp_task", "_tcp_audio_task", "_ctpp_task"
@@ -905,6 +917,10 @@ class VideoCallSession:
         # 6. Wait for device RTPC and ACK its link
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(device_rtpc.open_event.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
+            if device_rtpc.server_channel_id:
+                self._device_rtpc_req_id = device_rtpc.server_channel_id
+                if self._talkback_started and self._rtp_receiver is not None:
+                    self._rtp_receiver.start_audio_sender(self._device_rtpc_req_id)
         call_counter = await self._ack_device_rtpc_link(client, ctpp, our_addr, entrance_addr, call_counter)
 
         # Follow the same 6741W exception as initial call setup.
@@ -915,14 +931,14 @@ class VideoCallSession:
                 encode_call_response_ack(our_addr, entrance_addr, call_counter, prefix=0x1840),
             )
 
-        # 8. Renewal peer/accept (0x1860/0x0070) — triggers audio RTPC reopening
+        # The 6741W reads the renewal flag (00) as voice off.
         call_counter += _CTR_INCR_BYTE4
         await client.send_binary(
             ctpp,
-            encode_answer_peer(our_addr, entrance_addr, call_counter, renewal=True),
+            encode_answer_peer(our_addr, entrance_addr, call_counter, renewal=not self._is_6741w),
         )
         if is_verbose_logging():
-            _LOGGER.debug("Re-establish: sent renewal peer/accept (0x1860/0x0070)")
+            _LOGGER.debug("Re-establish: sent peer/accept")
 
         # 9. Drain stale RTSP queues while keeping RTP seq/ts monotonic
         if self._rtsp_server:
@@ -993,7 +1009,7 @@ class VideoCallSession:
 
         Called when the device initiates a ring (PREFIX_CALL_INIT). Reuses the
         existing CTPP channel opened by the coordinator VIP listener.
-        Does NOT start audio — call answer_inbound() separately.
+        Prepares the panel audio channel for talkback.
 
         preview_only: run the media setup through video-config (which requests
         the stream) but STOP before the PEER + call_accepted messages — i.e.
@@ -1282,20 +1298,14 @@ class VideoCallSession:
             await self._cleanup()
             raise VideoCallError(f"Failed to start inbound call: {e}") from e
 
-    def answer_inbound(self) -> None:
-        """Start two-way audio for an active inbound call (step 21).
-
-        Sends PCMA silence frames to the device so the visitor hears audio.
-        Must be called after start_inbound() succeeds and device RTPC opened.
-        """
-        if not self._rtp_receiver or self._device_rtpc_req_id == 0:
-            _LOGGER.warning("answer_inbound: no receiver or device RTPC req_id — cannot start audio")
-            return
+    def start_talkback(self) -> bool:
+        """Forward microphone audio to the panel on the active call."""
+        if not self._active or not self._rtp_receiver or not self._device_rtpc_req_id:
+            _LOGGER.warning("Cannot start talkback without an active call and panel audio channel")
+            return False
         self._rtp_receiver.start_audio_sender(self._device_rtpc_req_id)
-        if is_verbose_logging():
-            _LOGGER.info(
-                "Inbound call answered — audio sender started (req_id=0x%04X)", self._device_rtpc_req_id
-            )
+        self._talkback_started = True
+        return True
 
     @staticmethod
     async def _tcp_inbound_media_router(

@@ -83,6 +83,7 @@ class RtpReceiver:
         self._port = port
         self._control_req_id = control_req_id
         self._media_req_id = media_req_id
+        self._audio_device_req_id = 0
         self._audio_req_id = 0  # RTPC1 channel id — set after RTPC channels open
         self._udpm_token = udpm_token
 
@@ -240,15 +241,16 @@ class RtpReceiver:
         queue; for now blank frames keep the audio path alive even when no
         microphone source is available.
         """
+        self._audio_device_req_id = device_rtpc_req_id
         if self._audio_sender_task and not self._audio_sender_task.done():
             if is_verbose_logging():
                 _LOGGER.debug("Audio sender already running — skipping duplicate start")
             return
-        self._audio_sender_task = asyncio.create_task(self._audio_send_loop(device_rtpc_req_id))
+        self._audio_sender_task = asyncio.create_task(self._audio_send_loop())
         if is_verbose_logging():
             _LOGGER.debug("Audio sender started (device_rtpc_req_id=0x%04X)", device_rtpc_req_id)
 
-    async def _audio_send_loop(self, device_rtpc_req_id: int) -> None:
+    async def _audio_send_loop(self) -> None:
         """Send PCMA audio frames every 20 ms on the existing UDP socket.
 
         If a TCP audio writer is set and media arrives over TCP, frames go over
@@ -277,10 +279,11 @@ class RtpReceiver:
         mic = bytearray()  # mic samples waiting to be sent, in 20 ms frames
         mic_frames = 0  # frames taken from the backchannel (diagnostics)
         last_chunk = 0  # size of the last backchannel payload (diagnostics)
-        icona_prefix = struct.pack("<BBHH2s", 0x00, 0x06, _BODY_LEN, device_rtpc_req_id, b"\x00\x00")
+        mic_forwarded = False
         try:
             while self._running:
                 payload = _SILENCE
+                has_mic = False
                 if self._backchannel_queue is not None:
                     while not self._backchannel_queue.empty():
                         chunk = self._backchannel_queue.get_nowait()
@@ -292,6 +295,7 @@ class RtpReceiver:
                         payload = bytes(mic[:160])
                         del mic[:160]
                         mic_frames += 1
+                        has_mic = True
                 rtp_header = struct.pack(
                     ">BBHII",
                     0x80,  # V=2, P=0, X=0, CC=0
@@ -300,13 +304,22 @@ class RtpReceiver:
                     ts & 0xFFFFFFFF,
                     ssrc,
                 )
+                icona_prefix = struct.pack(
+                    "<BBHH2s", 0x00, 0x06, _BODY_LEN, self._audio_device_req_id, b"\x00\x00"
+                )
                 packet = icona_prefix + rtp_header + payload
-                if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0:
-                    if self._tcp_audio_write(packet):
-                        self._audio_sent_count += 1
+                sent = False
+                over_tcp = self._tcp_audio_write is not None and self._tcp_media_packet_count > 0
+                if over_tcp:
+                    sent = self._tcp_audio_write(packet)
                 elif self._transport:
                     self._transport.sendto(packet)
+                    sent = True
+                if sent:
                     self._audio_sent_count += 1
+                    if has_mic and not mic_forwarded:
+                        _LOGGER.debug("Forwarding microphone audio over %s", "TCP" if over_tcp else "UDP")
+                        mic_forwarded = True
                 seq += 1
                 if is_verbose_logging() and seq % 250 == 0:  # every 5 s
                     _LOGGER.debug(
@@ -508,6 +521,8 @@ class RtpReceiver:
         if not audio_payload:
             return
         self._audio_packet_count += 1
+        if self._audio_packet_count == 1:
+            _LOGGER.debug("Received entrance audio from the panel")
         if is_verbose_logging() and self._audio_packet_count <= 3:
             _LOGGER.debug(
                 "Audio RTP: PT=%d (%s), %d bytes payload",

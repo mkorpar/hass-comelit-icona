@@ -332,13 +332,10 @@ class ComelitStreamManager:
             return True
 
     async def async_answer_inbound(self) -> bool:
-        """Start two-way audio (TX) for the active inbound call."""
-        session = self._session
-        if session is None or not session.active:
-            _LOGGER.debug("answer_inbound: no active inbound session")
-            return False
-        session.answer_inbound()
-        return True
+        """Start microphone audio for the active intercom call."""
+        async with self._lock:
+            session = self._session
+            return session is not None and session.start_talkback()
 
     async def async_grab_snapshot(self) -> bytes | None:
         """Grab one JPEG from the currently-active session's receiver.

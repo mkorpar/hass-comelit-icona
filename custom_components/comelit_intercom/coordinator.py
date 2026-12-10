@@ -354,9 +354,9 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:  # noqa: BLE001
             _LOGGER.warning("Inbound video answer failed", exc_info=True)
 
-    async def async_answer_inbound(self) -> None:
-        """Start two-way audio for the active inbound call (answer button)."""
-        await self.stream.async_answer_inbound()
+    async def async_answer_inbound(self) -> bool:
+        """Start microphone audio for the active call."""
+        return await self.stream.async_answer_inbound()
 
     async def async_start_shared(self) -> None:
         """Connect + authenticate the shared client and open/init CTPP once.
