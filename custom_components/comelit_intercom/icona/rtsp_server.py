@@ -38,6 +38,7 @@ import logging
 import socket
 import struct
 import time
+from collections.abc import Awaitable, Callable
 
 from .const import is_audio_enabled, is_verbose_logging
 
@@ -98,7 +99,13 @@ class LocalRtspServer:
         await server.stop()
     """
 
-    def __init__(self, bind_host: str = "127.0.0.1") -> None:
+    def __init__(
+        self,
+        bind_host: str = "127.0.0.1",
+        *,
+        prepare_video: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self._prepare_video = prepare_video
         self._bind_host = bind_host
         self._rtsp_port: int = 0
         self._server: asyncio.Server | None = None
@@ -429,6 +436,13 @@ class LocalRtspServer:
                     )
 
                 elif method == "DESCRIBE":
+                    if self._prepare_video is not None:
+                        try:
+                            await self._prepare_video()
+                        except Exception:
+                            writer.write(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
+                            await writer.drain()
+                            break
                     # go2rtc requests the ONVIF backchannel by default (bare
                     # rtsp:// URL) via this header; only then do we advertise
                     # the sendonly mic track, so plain clients get clean video.

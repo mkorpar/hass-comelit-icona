@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import (
     CONF_ENABLE_AUDIO,
@@ -53,8 +55,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComelitConfigEntry) -> b
 
     coordinator = ComelitDataUpdateCoordinator(hass, entry)
 
-    # Fetch initial data (raises ConfigEntryNotReady on failure)
-    await coordinator.async_config_entry_first_refresh()
+    # The panel may accept TCP without responding to configuration requests.
+    # Let Home Assistant complete startup and retry setup if that happens.
+    try:
+        async with asyncio.timeout(20):
+            await coordinator.async_config_entry_first_refresh()
+    except TimeoutError as err:
+        raise ConfigEntryNotReady("Comelit did not respond during initial setup") from err
 
     # Store the coordinator on the config entry (modern runtime_data pattern)
     entry.runtime_data = coordinator

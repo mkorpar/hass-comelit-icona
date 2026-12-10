@@ -30,7 +30,7 @@ from homeassistant.core import HomeAssistant
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.models import DeviceConfig
 from .icona.rtsp_server import LocalRtspServer
-from .icona.video_call import VideoCallSession
+from .icona.video_call import VideoCallSession, VideoMediaTimeout
 
 if TYPE_CHECKING:
     from .coordinator import ComelitDataUpdateCoordinator
@@ -39,6 +39,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # Stop the call this long after the last viewer/still request.
 _IDLE_TIMEOUT = 30.0
+# Release an unused 6741W call before the panel's short video lease expires.
+_6741W_VIEWER_IDLE_TIMEOUT = 5.0
 # Grace period after starting a call before health/idle checking (lets media ramp
 # and HA/go2rtc connect).
 _CONNECT_GRACE = 12.0
@@ -75,6 +77,7 @@ class ComelitStreamManager:
         self._server: LocalRtspServer | None = None
         self._session: VideoCallSession | None = None
         self._entrance: str | None = None
+        self._requested_entrance: str | None = None
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
         self._last_use = 0.0
@@ -92,9 +95,14 @@ class ComelitStreamManager:
         self._last_use = self.hass.loop.time()
 
     async def async_stream_source(self, entrance: str) -> str | None:
-        """Ensure the shared call is running and return the RTSP URL."""
+        """Return the RTSP URL, preparing multi-entrance streams eagerly."""
         async with self._lock:
             try:
+                entrances = (self._vip() or {}).get("user-parameters", {}).get("entrance-address-book", [])
+                if len(entrances) == 1:
+                    await self._ensure_server()
+                    self._requested_entrance = entrance
+                    return self._server.rtsp_url
                 await self._ensure(entrance)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.error("Failed to start live video call: %s", err)
@@ -137,12 +145,29 @@ class ComelitStreamManager:
 
     # --- lifecycle -------------------------------------------------------
 
+    async def _ensure_server(self) -> None:
+        if self._server is None:
+            server = LocalRtspServer(prepare_video=self._prepare_requested_video)
+            await server.start()
+            self._server = server
+            _LOGGER.debug("RTSP server started at %s", server.rtsp_url)
+
+    async def _prepare_requested_video(self) -> None:
+        async with self._lock:
+            if self._requested_entrance is None:
+                return
+            try:
+                await self._ensure(self._requested_entrance)
+            except Exception as err:
+                _LOGGER.error("Failed to start live video call: %s", err)
+                await self._stop_session("start failure")
+                raise
+            self._touch()
+            self._last_stream_request = self.hass.loop.time()
+
     async def _ensure(self, entrance: str) -> None:
         """Start the RTSP server + shared call to *entrance* if not already up."""
-        if self._server is None:
-            self._server = LocalRtspServer()
-            await self._server.start()
-            _LOGGER.debug("RTSP server started at %s", self._server.rtsp_url)
+        await self._ensure_server()
 
         if (
             self._session is None
@@ -159,7 +184,16 @@ class ComelitStreamManager:
             # Don't resume the listener between stop and immediate restart —
             # _start_session pauses it again right away.
             await self._stop_session("restart", resume_listener=False)
-            await self._start_session(entrance)
+            try:
+                try:
+                    await self._start_session(entrance)
+                except VideoMediaTimeout as err:
+                    _LOGGER.info("%s; retrying the Comelit video call once", err)
+                    await self._stop_session("startup without video", resume_listener=False)
+                    await self._start_session(entrance)
+            except asyncio.CancelledError:
+                await self._stop_session("startup cancelled")
+                raise
             self._arm_idle_monitor()
         else:
             _LOGGER.debug("Reusing existing call to %s", entrance)
@@ -348,6 +382,9 @@ class ComelitStreamManager:
             await self._stop_session("on-ring snapshot done")
 
     async def _stop_session(self, reason: str = "", resume_listener: bool = True) -> None:
+        idle_task, self._idle_task = self._idle_task, None
+        if idle_task is not None and idle_task is not asyncio.current_task():
+            idle_task.cancel()
         if self._session is not None:
             _LOGGER.debug("Stopping video call (%s)", reason)
             with contextlib.suppress(Exception):
@@ -373,8 +410,6 @@ class ComelitStreamManager:
         re-attach the listener itself once CTPP is re-opened.
         """
         async with self._lock:
-            if self._idle_task and not self._idle_task.done():
-                self._idle_task.cancel()
             await self._stop_session("reconnect", resume_listener=False)
 
     def _arm_idle_monitor(self) -> None:
@@ -390,6 +425,7 @@ class ComelitStreamManager:
         loop = self.hass.loop
         last_pkts = -1
         stalled_since: float | None = None
+        no_viewers_since: float | None = None
         while True:
             await asyncio.sleep(2.0)
             session = self._session
@@ -422,26 +458,34 @@ class ComelitStreamManager:
                     await self._stop_session("media stalled")
                 return
 
-            # Idle: no live viewers and no recent still requests.
-            if (
-                server.client_count == 0
-                and now - self._last_use >= _IDLE_TIMEOUT
-            ):
+            # A viewer can attach again before the short Comelit lease ends.
+            # Count from the actual disconnect, not the last URL request.
+            if server.client_count:
+                no_viewers_since = None
+                continue
+            if no_viewers_since is None:
+                no_viewers_since = now
+            idle_timeout = (
+                _6741W_VIEWER_IDLE_TIMEOUT
+                if self._requested_entrance is not None
+                and self._coordinator.server_info.get("model") == "MSVF"
+                else _IDLE_TIMEOUT
+            )
+            if now - max(no_viewers_since, self._last_use) >= idle_timeout:
                 async with self._lock:
                     if (
-                        self._server
-                        and self._server.client_count == 0
-                        and loop.time() - self._last_use >= _IDLE_TIMEOUT
+                        self._session is session
+                        and self._server is server
+                        and server.client_count == 0
+                        and loop.time() - max(no_viewers_since, self._last_use) >= idle_timeout
                     ):
                         _LOGGER.info("No viewers/stills — stopping live video call")
                         await self._stop_session("idle")
-                return
+                        return
 
     async def async_shutdown(self) -> None:
         """Tear down the call and RTSP server (on entry unload)."""
         async with self._lock:
-            if self._idle_task and not self._idle_task.done():
-                self._idle_task.cancel()
             await self._stop_session("shutdown", resume_listener=False)
             if self._server is not None:
                 with contextlib.suppress(Exception):
