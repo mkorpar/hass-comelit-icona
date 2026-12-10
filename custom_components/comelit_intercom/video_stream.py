@@ -81,6 +81,7 @@ class ComelitStreamManager:
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
         self._last_use = 0.0
+        self._last_video_recovery = float("-inf")
         # Loop time of the last live-view (stream_source) request — distinct
         # from _last_use (which snapshots also bump). Used to avoid dropping a
         # snapshot-only preview call out from under a concurrent live viewer.
@@ -190,6 +191,12 @@ class ComelitStreamManager:
                 except VideoMediaTimeout as err:
                     _LOGGER.info("%s; retrying the Comelit video call once", err)
                     await self._stop_session("startup without video", resume_listener=False)
+                    now = self.hass.loop.time()
+                    if self._coordinator.server_info.get("model") == "MSVF":
+                        if now - self._last_video_recovery < _IDLE_TIMEOUT:
+                            raise
+                        self._last_video_recovery = now
+                        await self._coordinator.async_refresh_shared_for_video()
                     await self._start_session(entrance)
             except asyncio.CancelledError:
                 await self._stop_session("startup cancelled")

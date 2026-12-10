@@ -380,10 +380,10 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _connect_shared(self) -> None:
         """(Re)establish the shared client, open CTPP+CSPB, run init."""
         client = SharedIconaClient(self.host, self.port)
-        await client.connect()
         try:
+            await client.connect()
             await self._authenticate(client)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             with contextlib.suppress(Exception):
                 await client.disconnect()
             raise
@@ -736,6 +736,36 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug("Shared connection lost — scheduling reconnect")
         self.hass.async_create_task(self._reconnect_shared())
 
+    async def async_refresh_shared_for_video(self) -> None:
+        """Replace the 6741W transport once with the stream lock already held."""
+        if self._reconnecting or self._shutdown:
+            raise RuntimeError("Shared ICONA connection is already restarting")
+        self._reconnecting = True
+        self._cancel_keepalive()
+        self._cancel_frcg()
+        try:
+            async with asyncio.timeout(6):
+                if self.events_manager is not None:
+                    await self.events_manager.async_detach_local()
+                async with self._ctpp_lock:
+                    await self._disconnect_shared_client()
+                await self._connect_shared()
+        except (Exception, asyncio.CancelledError):
+            if not self._shutdown:
+                # The usual retry loop takes the stream lock after this
+                # request unwinds and can recover a partially opened client.
+                self.hass.async_create_task(self._reconnect_shared())
+            raise
+        finally:
+            self._reconnecting = False
+        _LOGGER.info("Shared ICONA connection refreshed for a silent video call")
+
+    async def _disconnect_shared_client(self) -> None:
+        client, self._shared_client = self._shared_client, None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+
     async def _reconnect_shared(self) -> None:
         """Tear down and re-establish the shared connection + CTPP + listener."""
         if self._reconnecting:
@@ -753,11 +783,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 with contextlib.suppress(Exception):
                     await self.events_manager.async_detach_local()
 
-            old = self._shared_client
-            self._shared_client = None
-            if old is not None:
-                with contextlib.suppress(Exception):
-                    await old.disconnect()
+            await self._disconnect_shared_client()
 
             # Retry indefinitely with backoff. The panel can be unreachable or
             # degraded (dropping connections) for a while — e.g. after a network
@@ -775,11 +801,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return
                 except Exception as err:  # noqa: BLE001
                     # Drop any half-open client from the failed attempt.
-                    partial = self._shared_client
-                    self._shared_client = None
-                    if partial is not None:
-                        with contextlib.suppress(Exception):
-                            await partial.disconnect()
+                    await self._disconnect_shared_client()
                     _LOGGER.warning(
                         "Shared reconnect attempt %d failed (retry in %ds): %s",
                         attempt,
@@ -799,11 +821,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.events_manager is not None:
             with contextlib.suppress(Exception):
                 await self.events_manager.async_detach_local()
-        client = self._shared_client
-        self._shared_client = None
-        if client is not None:
-            with contextlib.suppress(Exception):
-                await client.disconnect()
+        await self._disconnect_shared_client()
 
     def _is_peer_door(self, door: dict) -> bool:
         """True if *door* uses the ``opendoor-action: peer`` (1456S/6741W TAP) path."""
