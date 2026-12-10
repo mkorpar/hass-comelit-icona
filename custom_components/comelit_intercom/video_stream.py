@@ -39,8 +39,6 @@ _LOGGER = logging.getLogger(__name__)
 
 # Stop the call this long after the last viewer/still request.
 _IDLE_TIMEOUT = 30.0
-# Release an unused 6741W call before the panel's short video lease expires.
-_6741W_VIEWER_IDLE_TIMEOUT = 5.0
 # Grace period after starting a call before health/idle checking (lets media ramp
 # and HA/go2rtc connect).
 _CONNECT_GRACE = 12.0
@@ -148,10 +146,25 @@ class ComelitStreamManager:
 
     async def _ensure_server(self) -> None:
         if self._server is None:
-            server = LocalRtspServer(prepare_video=self._prepare_requested_video)
+            server = LocalRtspServer(
+                prepare_video=self._prepare_requested_video,
+                on_last_viewer_disconnected=self._on_last_viewer_disconnected,
+            )
             await server.start()
             self._server = server
             _LOGGER.debug("RTSP server started at %s", server.rtsp_url)
+
+    async def _on_last_viewer_disconnected(self, server: LocalRtspServer) -> None:
+        session = self._session
+        async with self._lock:
+            if (
+                session is not None
+                and self._session is session
+                and self._server is server
+                and server.viewer_count == 0
+            ):
+                await self._stop_session("last RTSP viewer disconnected")
+                _LOGGER.debug("Comelit call released after the last RTSP viewer disconnected")
 
     async def _prepare_requested_video(self) -> None:
         async with self._lock:
@@ -277,9 +290,7 @@ class ComelitStreamManager:
                 _LOGGER.debug("Inbound: a video session is already active — skipping")
                 return False
 
-            if self._server is None:
-                self._server = LocalRtspServer()
-                await self._server.start()
+            await self._ensure_server()
 
             # Pause the doorbell listener so the answer sequence owns CTPP.
             events = self._coordinator.events_manager
@@ -470,26 +481,20 @@ class ComelitStreamManager:
                     await self._stop_session("media stalled")
                 return
 
-            # A viewer can attach again before the short Comelit lease ends.
-            # Count from the actual disconnect, not the last URL request.
-            if server.client_count:
+            # Keep a timeout for snapshots and other calls that never gained
+            # an RTSP viewer. Live viewers are handled by the disconnect hook.
+            if server.viewer_count:
                 no_viewers_since = None
                 continue
             if no_viewers_since is None:
                 no_viewers_since = now
-            idle_timeout = (
-                _6741W_VIEWER_IDLE_TIMEOUT
-                if self._requested_entrance is not None
-                and self._coordinator.server_info.get("model") == "MSVF"
-                else _IDLE_TIMEOUT
-            )
-            if now - max(no_viewers_since, self._last_use) >= idle_timeout:
+            if now - max(no_viewers_since, self._last_use) >= _IDLE_TIMEOUT:
                 async with self._lock:
                     if (
                         self._session is session
                         and self._server is server
-                        and server.client_count == 0
-                        and loop.time() - max(no_viewers_since, self._last_use) >= idle_timeout
+                        and server.viewer_count == 0
+                        and loop.time() - max(no_viewers_since, self._last_use) >= _IDLE_TIMEOUT
                     ):
                         _LOGGER.info("No viewers/stills — stopping live video call")
                         await self._stop_session("idle")

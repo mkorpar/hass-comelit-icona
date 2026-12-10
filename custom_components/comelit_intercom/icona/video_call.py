@@ -619,7 +619,22 @@ class VideoCallSession:
                 + entrance_addr.encode("ascii") + b"\x00\x00"
             )
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._client.send_binary(ctpp, release), timeout=1.0)
+                async with asyncio.timeout(0.5):
+                    await self._client.send_binary(ctpp, release)
+                    tag = (counter ^ 0x80) & 0xFFFF
+                    sequence = ((counter >> 16) + 1) & 0xFF
+                    trailer = release[-24:-20] + release[-10:] + release[-20:-10]
+                    while (reply := await self._client.read_response(ctpp, timeout=0.25)) is not None:
+                        if self._is_call_ack(reply, tag, sequence, trailer):
+                            _LOGGER.debug("Comelit panel acknowledged call release")
+                            break
+                        if self._on_ring is not None and len(reply) >= 8:
+                            prefix = struct.unpack_from("<H", reply)[0]
+                            event = struct.unpack_from(">H", reply, 6)[0]
+                            if prefix == PREFIX_CALL_INIT or (
+                                prefix == PREFIX_VIP_EVENT and event == ACTION_IN_ALERTING
+                            ):
+                                self._forward_ring(reply)
 
         receiver, self._rtp_receiver = self._rtp_receiver, None
         if receiver:
@@ -1335,19 +1350,23 @@ class VideoCallSession:
         except Exception:
             _LOGGER.debug("TCP inbound media router error", exc_info=True)
 
+    @staticmethod
+    def _is_call_ack(response: bytes, tag: int, sequence: int, addresses: bytes) -> bool:
+        return (
+            len(response) == 32
+            and response[:2] == b"\x00\x18"
+            and response[6:8] == b"\x00\x00"
+            and struct.unpack_from("<H", response, 2)[0] == tag
+            and response[5] == sequence
+            and response[8:] == addresses
+        )
+
     def _match_door_ack(self, response: bytes) -> None:
         pending = self._pending_door_ack
         if pending is None:
             return
         tag, sequence, addresses, future = pending
-        if (
-            len(response) == 32
-            and response[6:8] == b"\x00\x00"
-            and struct.unpack_from("<H", response, 2)[0] == tag
-            and response[5] == sequence
-            and response[8:] == addresses
-            and not future.done()
-        ):
+        if not future.done() and self._is_call_ack(response, tag, sequence, addresses):
             future.set_result(None)
 
     async def async_open_door_on_ctpp(self, relay_index: int) -> bool:

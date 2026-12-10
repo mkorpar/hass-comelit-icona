@@ -104,8 +104,11 @@ class LocalRtspServer:
         bind_host: str = "127.0.0.1",
         *,
         prepare_video: Callable[[], Awaitable[None]] | None = None,
+        on_last_viewer_disconnected: Callable[[LocalRtspServer], Awaitable[None]] | None = None,
     ) -> None:
         self._prepare_video = prepare_video
+        self._on_last_viewer_disconnected = on_last_viewer_disconnected
+        self._viewers: set[asyncio.StreamWriter] = set()
         self._bind_host = bind_host
         self._rtsp_port: int = 0
         self._server: asyncio.Server | None = None
@@ -245,10 +248,18 @@ class LocalRtspServer:
             _LOGGER.info("RTSP server started: %s", self.rtsp_url)
         return self.rtsp_url
 
+    @property
+    def viewer_count(self) -> int:
+        """Count streaming clients and clients negotiating an RTSP session."""
+        return len(self._viewers)
+
     async def stop(self) -> None:
         """Stop the server, feed tasks, and all client connections."""
         self._running = False
-        self._active_clients.clear()
+        self.disconnect_clients()
+        for viewer in self._viewers:
+            viewer.close()
+        self._viewers.clear()
 
         for task in self._feed_tasks:
             if not task.done():
@@ -428,6 +439,16 @@ class LocalRtspServer:
                 if is_verbose_logging():
                     _LOGGER.debug("RTSP %s from %s", method, client_host)
 
+                if method in ("DESCRIBE", "PLAY") and writer not in self._viewers:
+                    self._viewers.add(writer)
+                    if self._prepare_video is not None:
+                        try:
+                            await self._prepare_video()
+                        except Exception:
+                            writer.write(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
+                            await writer.drain()
+                            break
+
                 if method == "OPTIONS":
                     self._send(
                         writer,
@@ -436,13 +457,6 @@ class LocalRtspServer:
                     )
 
                 elif method == "DESCRIBE":
-                    if self._prepare_video is not None:
-                        try:
-                            await self._prepare_video()
-                        except Exception:
-                            writer.write(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
-                            await writer.drain()
-                            break
                     # go2rtc requests the ONVIF backchannel by default (bare
                     # rtsp:// URL) via this header; only then do we advertise
                     # the sendonly mic track, so plain clients get clean video.
@@ -534,6 +548,10 @@ class LocalRtspServer:
                     )
             with contextlib.suppress(Exception):
                 writer.close()
+            if writer in self._viewers:
+                self._viewers.remove(writer)
+                if self._running and not self._viewers and self._on_last_viewer_disconnected:
+                    await self._on_last_viewer_disconnected(self)
 
     def _parse_setup(
         self,
