@@ -487,17 +487,11 @@ class VideoCallSession:
             if is_verbose_logging():
                 _LOGGER.debug("Sent RTPC link, our_counter=0x%08X", call_counter)
 
-            # Step 8b: Send video config IMMEDIATELY after RTPC link — BEFORE waiting
-            # for device RTPC. PCAP shows the Android app sends VIDEO_CONFIG as message
-            # #17 while device opens its own RTPC at #18. If we wait for device RTPC
-            # first, the device doesn't enter the correct state for HANGUP/ZERO recovery.
-            # PCAP: call_counter +0x00010000 (byte[4] +1) for video config DATA message.
-            call_counter += _CTR_INCR_BYTE4
-            vid_config = encode_video_config(our_addr, entrance_addr, media_req_id, call_counter)
-            await client.send_binary(ctpp, vid_config)
-            if is_verbose_logging():
-                _LOGGER.debug("Sent video config (before device RTPC), our_counter=0x%08X", call_counter)
-
+            # The 6741W app acknowledges the panel's audio offer before requesting video.
+            if not self._is_6741w:
+                call_counter += _CTR_INCR_BYTE4
+                vid_config = encode_video_config(our_addr, entrance_addr, media_req_id, call_counter)
+                await client.send_binary(ctpp, vid_config)
             # Step 9: Now wait for device to open its own RTPC channel, then ACK
             # its CTPP RTPC link message.
             # PCAP sequence after phone's RTPC link + video config:
@@ -518,6 +512,11 @@ class VideoCallSession:
 
             # Read and ACK device's CTPP RTPC link (0x1840/0x000A)
             call_counter = await self._ack_device_rtpc_link(client, ctpp, our_addr, entrance_addr, call_counter)
+
+            if self._is_6741w:
+                call_counter += _CTR_INCR_BYTE4
+                vid_config = encode_video_config(our_addr, entrance_addr, media_req_id, call_counter)
+                await client.send_binary(ctpp, vid_config)
 
             # Step 9b: Send initial HANGUP/ZERO (0x1840/0x0000) to signal "call accepted".
             # PCAP (PCAPdroid_06_Mar_23_28_05): app sends this ~3s after video setup.
@@ -1322,22 +1321,31 @@ class VideoCallSession:
         our_addr: str, our_base_addr: str, call_counter: int, renewal_ack_ts: int,
     ) -> None:
         client = self._client
-        # Step 13: PEER message — inbound=True uses 48B format with our_base_addr as callee
-        call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-        await client.send_binary(
-            ctpp, encode_answer_peer(our_addr, our_base_addr, call_counter, inbound=True)
-        )
+        # A 6741W enables voice after the call is answered. Request entrance
+        # audio again on the existing RTPC channel during that transition.
+        if self._is_6741w:
+            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+            await client.send_binary(ctpp, encode_call_accepted(our_addr, our_base_addr, call_counter))
+            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+            await client.send_binary(
+                ctpp, encode_rtpc_link(our_addr, our_base_addr, rtpc1.server_channel_id, call_counter)
+            )
+        else:
+            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+            await client.send_binary(
+                ctpp, encode_answer_peer(our_addr, our_base_addr, call_counter, inbound=True)
+            )
 
-        # Step 14: call_accepted sent TO device (reversed from outbound, PCAP2-verified)
-        call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-        await client.send_binary(ctpp, encode_call_accepted(our_addr, our_base_addr, call_counter))
+            # Step 14: call_accepted sent TO device (reversed from outbound, PCAP2-verified)
+            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+            await client.send_binary(ctpp, encode_call_accepted(our_addr, our_base_addr, call_counter))
 
         # Step 15: Drain CTPP — ACK 0x1840/0x000A (rtpc_link) + 0x1840/0x000E (peer)
         # using transform(device_ts). Device opens its RTPC only AFTER receiving these ACKs.
         acked_rtpc_link = False
         acked_peer = False
         drain_deadline = asyncio.get_running_loop().time() + 10.0
-        while not (acked_rtpc_link and acked_peer):
+        while not (acked_rtpc_link and (self._is_6741w or acked_peer)):
             remaining = drain_deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
@@ -1356,8 +1364,15 @@ class VideoCallSession:
                 _rb[2], _rb[3] = _rb[3], (_rb[2] + 1) & 0xFF
                 ack_ts = struct.unpack("<I", bytes(_rb))[0]
                 await client.send_binary(ctpp, encode_call_response_ack(our_addr, our_base_addr, ack_ts))
+                if self._is_6741w and (ack_ts & 0xFFFF) == (call_counter & 0xFFFF):
+                    call_counter = (call_counter & 0x00FFFFFF) | (ack_ts & 0xFF000000)
                 if action == 0x000A:
-                    acked_rtpc_link = True
+                    if not self._is_6741w:
+                        acked_rtpc_link = True
+                    elif (len(data) >= 18 and data[8:11] == b"\x00\x11\x18"
+                          and (dev_ts & 0xFF7F) == (call_counter & 0xFF7F)):
+                        self._device_rtpc_req_id = struct.unpack_from("<H", data, 16)[0]
+                        acked_rtpc_link = bool(self._device_rtpc_req_id)
                 elif action == 0x000E:
                     acked_peer = True
             elif msg_type == 0x1860 and action == 0x0010 and renewal_ack_ts:
@@ -1369,10 +1384,19 @@ class VideoCallSession:
                     encode_call_response_ack(our_addr, our_base_addr, renewal_ack_ts, prefix=0x1820),
                 )
 
+        if self._is_6741w:
+            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+            await client.send_binary(ctpp, encode_answer_peer(our_addr, our_base_addr, call_counter, inbound=True))
+            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+            await client.send_binary(
+                ctpp, encode_rtpc_link(our_addr, our_base_addr, rtpc1.server_channel_id, call_counter)
+            )
+
         # Step 16: Wait for device to open its RTPC channel
         try:
-            await asyncio.wait_for(device_rtpc.open_event.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
-            self._device_rtpc_req_id = device_rtpc.server_channel_id
+            if not self._device_rtpc_req_id:
+                await asyncio.wait_for(device_rtpc.open_event.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
+                self._device_rtpc_req_id = device_rtpc.server_channel_id
             if is_verbose_logging():
                 _LOGGER.debug("Inbound: device RTPC=0x%04X", self._device_rtpc_req_id)
             # Step 17: Start audio sender immediately — device requires this for video to flow
