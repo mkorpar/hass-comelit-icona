@@ -83,6 +83,7 @@ class ComelitStreamManager:
         self._answered_session: VideoCallSession | None = None
         self._last_use = 0.0
         self._last_video_recovery = float("-inf")
+        self._next_viewer_attempt = 0.0
         self._msvf_udp_port = 0
         # Loop time of the last live-view (stream_source) request — distinct
         # from _last_use (which snapshots also bump). Used to avoid dropping a
@@ -172,17 +173,31 @@ class ComelitStreamManager:
                 _LOGGER.debug("Comelit call released after the last RTSP viewer disconnected")
 
     async def _prepare_requested_video(self) -> None:
-        async with self._lock:
-            if self._requested_entrance is None:
-                return
-            try:
-                await self._ensure(self._requested_entrance)
-            except Exception as err:
-                _LOGGER.error("Failed to start live video call: %s", err)
-                await self._stop_session("start failure")
-                raise
-            self._touch()
-            self._last_stream_request = self.hass.loop.time()
+        # The RTSP handler cancels this coroutine when its viewer disconnects.
+        # Keep the existing transport through a media timeout, so go2rtc can
+        # deliver the first frame without closing and re-opening its producer.
+        while True:
+            async with self._lock:
+                if self._requested_entrance is None:
+                    return
+                delay = self._next_viewer_attempt - self.hass.loop.time()
+                if delay <= 0:
+                    try:
+                        await self._ensure(self._requested_entrance)
+                    except VideoMediaTimeout as err:
+                        await self._stop_session("viewer waiting for video")
+                        self._next_viewer_attempt = self.hass.loop.time() + 1
+                        _LOGGER.info("%s; retrying while the RTSP viewer is connected", err)
+                        delay = 1
+                    except Exception as err:
+                        _LOGGER.error("Failed to start live video call: %s", err)
+                        await self._stop_session("start failure")
+                        raise
+                    else:
+                        self._touch()
+                        self._last_stream_request = self.hass.loop.time()
+                        return
+            await asyncio.sleep(delay)
 
     async def _ensure(self, entrance: str) -> None:
         """Start the RTSP server + shared call to *entrance* if not already up."""
