@@ -26,11 +26,12 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.models import DeviceConfig
 from .icona.rtsp_server import LocalRtspServer
-from .icona.video_call import VideoCallSession, VideoMediaTimeout
+from .icona.video_call import VideoCallBusy, VideoCallSession, VideoMediaTimeout
 
 if TYPE_CHECKING:
     from .coordinator import ComelitDataUpdateCoordinator
@@ -264,6 +265,14 @@ class ComelitStreamManager:
             )
             try:
                 await self._session.start(local_udp_port=self._msvf_udp_port)
+            except VideoCallBusy:
+                entry = self._coordinator.entry
+                entity_id = er.async_get(self.hass).async_get_entity_id(
+                    "camera", "comelit_intercom", f"{entry.unique_id}_camera_{entrance}"
+                )
+                if entity_id:
+                    self.hass.bus.async_fire("comelit_intercom_video_busy", {"entity_id": entity_id})
+                raise
             finally:
                 if self._session.local_udp_port:
                     self._msvf_udp_port = self._session.local_udp_port

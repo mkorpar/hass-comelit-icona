@@ -53,6 +53,10 @@ _CTR_INCR_BYTE5 = 0x01000000  # only byte[5] increments
 _CTR_INCR_BOTH = 0x01010000  # both byte[4] and byte[5] increment
 
 
+class VideoCallBusy(VideoCallError):
+    """The panel explicitly refused this outbound call with cause 8."""
+
+
 class VideoMediaTimeout(VideoCallError):
     """The call was set up but no video arrived."""
 
@@ -248,6 +252,40 @@ class VideoCallSession:
         return call_counter
 
     async def start(self, local_udp_port: int = 0) -> RtpReceiver:
+        # A RELEASE may arrive while startup is waiting on a different channel
+        # (or on its first video frame). Observe CTPP throughout negotiation.
+        refused = asyncio.get_running_loop().create_future()
+        def observe(packet: bytes) -> bool:
+            if self._outbound_call is None or refused.done():
+                return False
+            tag = (self._call_counter & 0xFFFF) ^ 0x80
+            if (len(packet) != 36 or packet[1] != 0x18
+                    or struct.unpack_from("<H", packet, 2)[0] != tag
+                    or packet[6:11] != b"\x00\x03\x00\x0e\x08"
+                    or packet[12:16] != b"\xff" * 4):
+                return False
+            refused.set_result((packet, self._outbound_call))
+            self._outbound_call = None  # peer already released this call
+            return True
+
+        self._client.video_start_response = observe
+        setup = asyncio.create_task(self._start(local_udp_port))
+        try:
+            await asyncio.wait((setup, refused), return_when=asyncio.FIRST_COMPLETED)
+            if refused.done():
+                packet, (ctpp, caller, entrance) = refused.result()
+                ack = device_request_ack_timestamp(struct.unpack_from("<I", packet, 2)[0], True)
+                with contextlib.suppress(Exception):
+                    await self._client.send_binary(ctpp, encode_call_response_ack(caller, entrance, ack))
+                raise VideoCallBusy("Intercom busy (release cause 8)")
+            return await setup
+        finally:
+            self._client.video_start_response = None
+            if not setup.done():
+                setup.cancel()
+            await asyncio.gather(setup, return_exceptions=True)
+
+    async def _start(self, local_udp_port: int) -> RtpReceiver:
         """Execute the full TCP signaling sequence and start UDP receiver.
 
         The signaling flow matches the real Android app (from PCAP analysis):
@@ -334,9 +372,9 @@ class VideoCallSession:
             # session ID while keeping the same counter starting point (high 16 bits).
             call_ts = (init_ts + 1) & 0xFFFFFFFF
             call_init = encode_call_init(our_addr, entrance_addr, call_ts)
-            await client.send_binary(ctpp, call_init)
             self._outbound_call = (ctpp, our_addr, entrance_addr)
             self._call_counter = call_ts
+            await client.send_binary(ctpp, call_init)
 
             # Step 4: Open UDPM immediately after call init (PCAP order)
             udpm = await client.open_channel("UDPM", ChannelType.UAUT, trailing_byte=1)

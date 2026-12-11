@@ -47,6 +47,7 @@ class IconaBridgeClient:
         self._receive_task: asyncio.Task | None = None
         self._callbacks: dict[int, asyncio.Future] = {}
         self._push_callback: Callable[[dict], None] | None = None
+        self.video_start_response: Callable[[bytes], bool] | None = None
         self._connected = False
         self._disconnect_callback: Callable[[], None] | None = None
 
@@ -311,6 +312,8 @@ class IconaBridgeClient:
         # Queue response on the matching channel (for read_response)
         for ch in self._channels.values():
             if ch.server_channel_id == request_id and ch.is_open:
+                if ch.name == "CTPP" and self.video_start_response and self.video_start_response(body):
+                    return
                 ch.response_queue.put_nowait(body)
                 if is_verbose_logging():
                     if is_json_body(body):
