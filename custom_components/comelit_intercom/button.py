@@ -35,4 +35,4 @@ class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
     async def async_press(self) -> None:
         """Enable the microphone path on the current video call."""
         if not await self.coordinator.async_answer_inbound():
-            raise HomeAssistantError("Intercom audio is unavailable. Open the live view first.")
+            raise HomeAssistantError("Could not enable two-way audio for this entrance.")

@@ -385,11 +385,25 @@ class ComelitStreamManager:
             return await session.async_open_door_on_ctpp(int(door["output-index"]))
 
     async def async_answer_inbound(self) -> bool:
-        """Start microphone audio for the active intercom call."""
+        """Reuse the active session, or prepare the configured entrance on demand."""
         async with self._lock:
+            started_here = not self.session_active
+            if started_here:
+                entries = (self._vip() or {}).get("user-parameters", {}).get("entrance-address-book", [])
+                entrances = {item["apt-address"] for item in entries if item.get("apt-address")}
+                if len(entrances) != 1:
+                    return False
+                try:
+                    await self._ensure(entrances.pop())
+                except BaseException:
+                    await self._stop_session("answer setup failed")
+                    raise
             session = self._session
             if session is None or not session.start_talkback():
+                if started_here:
+                    await self._stop_session("answer has no panel audio channel")
                 return False
+            self._touch()
             self._answered_session = session
             self._ring_preview = None
             return True
