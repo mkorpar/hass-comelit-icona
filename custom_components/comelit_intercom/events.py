@@ -21,7 +21,6 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
-    CONF_AUTO_ANSWER,
     CONF_ENABLE_NOTIFICATIONS,
     DOMAIN,
     EVENT_DOORBELL,
@@ -145,16 +144,13 @@ class ComelitEventsManager:
         vip = self.coordinator.vip_config or {}
         apt = vip.get("apt-address", "")
         sub = vip.get("apt-subaddress", 0)
-        # The ring sensor owns the timed camera preview. Only explicit
-        # auto-answer takes over the panel's inbound signaling here.
-        auto_answer = self.entry.options.get(CONF_AUTO_ANSWER, False)
         listener = VipEventListener(
             client,
             apt,
             sub,
             self._handle_ring,
             init_ts=self.coordinator.ctpp_init_ts,
-            on_inbound_ring=self.coordinator._on_inbound_ring if auto_answer else None,
+            on_inbound_ring=self.coordinator._on_inbound_ring,
         )
         try:
             await listener.start()

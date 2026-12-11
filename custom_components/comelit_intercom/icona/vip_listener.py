@@ -255,7 +255,7 @@ class VipEventListener:
             # caller with no camera (floor/Etagen call) — then we ACK the ring
             # normally so the device doesn't keep retransmitting.
             handled_inbound = False
-            if prefix == PREFIX_CALL_INIT and self._on_inbound_ring is not None:
+            if prefix == PREFIX_CALL_INIT and msg.get("call_tag") != b"FF" and self._on_inbound_ring is not None:
                 entrance_addr = _extract_caller(addresses, self._apt)
                 ring_ts = msg["timestamp"]
                 if is_verbose_logging():

@@ -79,6 +79,10 @@ class ComelitStreamManager:
         self._requested_entrance: str | None = None
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
+        self._invited_entrance: str | None = None
+        self._preload_task: asyncio.Task | None = None
+        self._invitation_deadline = 0.0
+        self._invitation_tag: int | None = None
         self._ring_preview: VideoCallSession | None = None
         self._answered_session: VideoCallSession | None = None
         self._last_use = 0.0
@@ -100,6 +104,7 @@ class ComelitStreamManager:
 
     async def async_stream_source(self, entrance: str) -> str | None:
         """Return the RTSP URL, preparing multi-entrance streams eagerly."""
+        await self._wait_for_preload(entrance)
         async with self._lock:
             try:
                 entrances = (self._vip() or {}).get("user-parameters", {}).get("entrance-address-book", [])
@@ -122,6 +127,7 @@ class ComelitStreamManager:
         self, entrance: str, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Return a fresh JPEG still from the shared call."""
+        await self._wait_for_preload(entrance)
         async with self._lock:
             try:
                 await self._ensure(entrance)
@@ -177,6 +183,7 @@ class ComelitStreamManager:
         # Keep the existing transport through a media timeout, so go2rtc can
         # deliver the first frame without closing and re-opening its producer.
         while True:
+            await self._wait_for_preload(self._requested_entrance)
             async with self._lock:
                 if self._requested_entrance is None:
                     return
@@ -208,6 +215,8 @@ class ComelitStreamManager:
             or not self._session.active
             or self._entrance != entrance
         ):
+            if self._invited_entrance == entrance and self.hass.loop.time() < self._invitation_deadline:
+                raise RuntimeError("Incoming video is unavailable")
             if self._session is not None:
                 _LOGGER.debug(
                     "Recreating call (active=%s, entrance %s->%s)",
@@ -297,9 +306,31 @@ class ComelitStreamManager:
 
     # --- inbound (device-initiated ring answer) --------------------------
 
+    async def _wait_for_preload(self, entrance: str | None = None) -> None:
+        task = self._preload_task
+        if task and not task.done() and entrance in (None, self._invited_entrance):
+            await asyncio.shield(task)
+
+    def preload_ring(self, entrance: str, ring_ts: int, renewal_ack_ts: int, preview_only: bool) -> bool:
+        """Start media on the panel's invitation without dialing the entrance."""
+        now = self.hass.loop.time()
+        tag = ring_ts & 0xFFFF
+        if self._invited_entrance == entrance and now < self._invitation_deadline and self._invitation_tag == tag:
+            return True
+        if self.session_active or (self._preload_task and not self._preload_task.done()):
+            return False
+        self._invited_entrance = entrance
+        self._invitation_tag = tag
+        deadline = self._invitation_deadline = now + 30
+        self._preload_task = self._coordinator.entry.async_create_background_task(
+            self.hass, self.async_start_inbound(entrance, ring_ts, renewal_ack_ts, preview_only, deadline),
+            "comelit-incoming-preview",
+        )
+        return True
+
     async def async_start_inbound(
         self, entrance: str, ring_ts: int, renewal_ack_ts: int = 0,
-        preview_only: bool = False,
+        preview_only: bool = False, deadline: float | None = None,
     ) -> bool:
         """Answer a device-initiated ring and start two-way media.
 
@@ -348,21 +379,30 @@ class ComelitStreamManager:
                     device_model=self._coordinator.server_info.get("model", ""),
                 )
                 try:
-                    await session.start_inbound(
-                        entrance, ring_ts, renewal_ack_ts=renewal_ack_ts,
-                        preview_only=preview_only,
-                    )
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("Inbound call answer failed: %s", err)
+                    async with asyncio.timeout_at(deadline):
+                        await session.start_inbound(
+                            entrance, ring_ts, renewal_ack_ts=renewal_ack_ts, preview_only=preview_only,
+                        )
+                except (Exception, asyncio.CancelledError) as err:
+                    _LOGGER.debug("Incoming video setup ended: %r", err)
                     with contextlib.suppress(Exception):
                         await session.stop()
                     # Hand CTPP back to the doorbell listener.
                     if events is not None:
                         with contextlib.suppress(Exception):
                             await events.async_resume_local()
+                    if isinstance(err, asyncio.CancelledError):
+                        raise
+                    _LOGGER.warning("Incoming video setup failed: %r", err)
                     return False
                 self._session = session
-                if not preview_only:
+                if preview_only:
+                    self._ring_preview = session
+                    self._coordinator.entry.async_create_background_task(
+                        self.hass, self._expire_ring_preview(session, deadline or self.hass.loop.time() + 30),
+                        "comelit-inbound-preview-expiry",
+                    )
+                else:
                     self._answered_session = session
 
             self._server.mark_ready()
@@ -386,6 +426,7 @@ class ComelitStreamManager:
 
     async def async_answer_inbound(self) -> bool:
         """Reuse the active session, or prepare the configured entrance on demand."""
+        await self._wait_for_preload()
         async with self._lock:
             started_here = not self.session_active
             if started_here:
@@ -399,6 +440,12 @@ class ComelitStreamManager:
                     await self._stop_session("answer setup failed")
                     raise
             session = self._session
+            if session is not None and session is self._ring_preview:
+                try:
+                    await session.accept_preview()
+                except BaseException:
+                    await self._stop_session("incoming answer failed")
+                    raise
             if session is None or not session.start_talkback():
                 if started_here:
                     await self._stop_session("answer has no panel audio channel")
@@ -409,6 +456,7 @@ class ComelitStreamManager:
             return True
 
     async def async_ring_image(self, entrance: str, deadline: float) -> bytes | None:
+        await self._wait_for_preload(entrance)
         async with self._lock:
             try:
                 await self._ensure(entrance)
@@ -419,7 +467,7 @@ class ComelitStreamManager:
             session = self._session
             if session is None:
                 return None
-            if session is not self._answered_session:
+            if session is not self._answered_session and session is not self._ring_preview:
                 self._ring_preview = session
                 self._coordinator.entry.async_create_background_task(
                     self.hass, self._expire_ring_preview(session, deadline), "comelit-ring-expiry"
@@ -562,7 +610,7 @@ class ComelitStreamManager:
 
             # Keep a timeout for snapshots and other calls that never gained
             # an RTSP viewer. Live viewers are handled by the disconnect hook.
-            if server.viewer_count:
+            if server.viewer_count or session is self._ring_preview:
                 no_viewers_since = None
                 continue
             if no_viewers_since is None:
