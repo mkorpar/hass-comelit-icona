@@ -15,7 +15,7 @@ from homeassistant.helpers.event import async_call_later
 
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .fcm_push import signal_doorbell
+from .const import DOMAIN
 
 # How long the "ringing" sensor stays on after a ring (no reliable call-end
 # is delivered on this firmware, so we auto-clear).
@@ -79,18 +79,19 @@ class ComelitRingingSensor(BinarySensorEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                signal_doorbell(self._coordinator.entry.entry_id),
+                f"{DOMAIN}_incoming_{self._coordinator.entry.entry_id}",
                 self._handle_ring,
             )
         )
 
     @callback
-    def _handle_ring(self, payload: dict) -> None:
-        """Turn on and schedule auto-off."""
-        if payload.get("event_type", "ring") != "ring":
+    def _handle_ring(self, active: bool) -> None:
+        """Report an entrance invitation that Home Assistant can actually use."""
+        if not active:
+            if self._cancel_off is not None:
+                self._cancel_off()
+            self._clear(None)
             return
-        if not self._attr_is_on:
-            self._coordinator.ring_history.detected(payload.get("caller"))
         self._attr_is_on = True
         self.async_write_ha_state()
         if self._cancel_off is not None:

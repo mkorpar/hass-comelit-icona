@@ -59,6 +59,8 @@ async def async_setup_entry(
         entities.append(
             ComelitEntranceCamera(coordinator, ent.get("name") or "Entrance", addr)
         )
+    if entities:
+        entities.append(ComelitIncomingCamera(coordinator, "Incoming call", ""))
     async_add_entities(entities)
 
 
@@ -118,11 +120,7 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
     @callback
     def _handle_ring(self, payload: dict[str, Any]) -> None:
         caller = payload.get("caller") or ""
-        if payload.get("source") == "cloud":
-            # Cloud fallback: the local connection is down, so there's no
-            # inbound call to snapshot from — use the on-demand outbound grab.
-            self.hass.async_create_task(self._refresh(force=True))
-        elif address_matches(caller, self._entrance):
+        if payload.get("source") == "local" and address_matches(caller, self._entrance):
             # Local ring: the coordinator runs the inbound preview and pushes a
             # fresh still. Arm the wait window so a notification's camera_proxy
             # fetch blocks for that still instead of returning a stale one.
@@ -181,3 +179,17 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
                 self._image = image
                 self._image_ts = time.monotonic()
                 self.async_write_ha_state()
+
+
+class ComelitIncomingCamera(ComelitEntranceCamera):
+    """Live view of the existing incoming session for this intercom."""
+
+    def __init__(self, coordinator, name, entrance_address):
+        super().__init__(coordinator, name, entrance_address)
+        self._attr_unique_id = f"{coordinator.entry.unique_id}_incoming_camera"
+
+    async def stream_source(self) -> str:
+        return await self.coordinator.stream.async_incoming_stream_source()
+
+    async def async_camera_image(self, width=None, height=None):
+        return None

@@ -123,6 +123,8 @@ class VideoCallSession:
         self._ctpp_task: asyncio.Task | None = None
         self._answer_task: asyncio.Task | None = None
         self._active = False
+        self._incoming_ended = False
+        self._release_observer = None
         self._accept_preview: Callable[[], Awaitable[None]] | None = None
         self._outbound_call: tuple[Channel, str, str] | None = None
         self._pending_door_ack: tuple[int, int, bytes, asyncio.Future[None]] | None = None
@@ -142,7 +144,7 @@ class VideoCallSession:
     @property
     def active(self) -> bool:
         """Return True if the video session is currently active."""
-        return self._active
+        return self._active and not self._incoming_ended
 
     @property
     def rtp_receiver(self) -> RtpReceiver | None:
@@ -640,6 +642,9 @@ class VideoCallSession:
         freeze the event loop for 30-40s (observed on Python 3.14/aarch64).
         """
         self._active = False
+        if self._release_observer is not None and self._client.video_start_response is self._release_observer:
+            self._client.video_start_response = None
+        self._release_observer = None
         self._accept_preview = None
         self._device_rtpc_req_id = 0
         self._talkback_started = False
@@ -780,6 +785,9 @@ class VideoCallSession:
                     continue
                 msg_type = struct.unpack_from("<H", resp, 0)[0]
                 action = struct.unpack_from(">H", resp, 6)[0] if len(resp) >= 8 else 0
+                if self._incoming_ended:
+                    await self._ack_device_request(client, ctpp, our_addr, entrance_addr, resp, action)
+                    return
                 sub = struct.unpack_from(">H", resp, 8)[0] if len(resp) >= 10 else 0
                 # A NEW incoming ring during our active call — a re-press, or a
                 # ring from a different entrance — arrives as 0x18C0/0x0028 or
@@ -1124,6 +1132,16 @@ class VideoCallSession:
             if ctpp is None:
                 raise VideoCallError("No held CTPP channel for inbound answer")
 
+            def observe_release(packet: bytes) -> bool:
+                if (len(packet) >= 12 and packet[:2] in (b"\x40\x18", b"\x60\x18")
+                        and packet[6:10] == b"\x00\x03\x00\x0e"
+                        and int.from_bytes(packet[2:4], "little") == (ring_ts & 0xFFFF)):
+                    self._incoming_ended = True
+                    if self._on_call_end:
+                        self._on_call_end()
+                return False  # Leave the frame available for normal acknowledgement.
+
+            self._release_observer = client.video_start_response = observe_release
             device_rtpc = client.register_placeholder_channel("RTPC_DEVICE")
 
             # Step 1: ACK ring with fresh_ts
@@ -1422,7 +1440,7 @@ class VideoCallSession:
 
     def start_talkback(self) -> bool:
         """Forward microphone audio to the panel on the active call."""
-        if not self._active or not self._rtp_receiver or not self._device_rtpc_req_id:
+        if not self.active or not self._rtp_receiver or not self._device_rtpc_req_id:
             _LOGGER.warning("Cannot start talkback without an active call and panel audio channel")
             return False
         self._rtp_receiver.start_audio_sender(self._device_rtpc_req_id)

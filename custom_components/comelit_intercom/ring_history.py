@@ -15,7 +15,6 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DOMAIN
-from .events import address_matches
 from .fcm_push import signal_snapshot
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,26 +28,20 @@ class RingHistory:
         self.store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.ring_history", private=True)
         self.lock = asyncio.Lock()
 
-    def detected(self, caller):
-        entrances = (self.coordinator.vip_config or {}).get("user-parameters", {}).get("entrance-address-book", [])
-        addresses = [item["apt-address"] for item in entrances if item.get("apt-address")]
-        entrance = next((addr for addr in addresses if address_matches(caller, addr)), None)
-        if entrance is None and len(addresses) == 1:
-            entrance = addresses[0]
-        if entrance:
-            row = {"id": uuid4().hex, "at": time.time_ns() // 1_000_000, "entrance": entrance}
-            deadline = self.hass.loop.time() + 30
-            self.entry.async_create_background_task(
-                self.hass, self._capture(row, deadline), "comelit-ring-capture"
-            )
+    def detected(self, entrance, session):
+        row = {"id": uuid4().hex, "at": time.time_ns() // 1_000_000, "entrance": entrance}
+        deadline = self.hass.loop.time() + 30
+        self.entry.async_create_background_task(
+            self.hass, self._capture(row, deadline, session), "comelit-ring-capture"
+        )
 
-    async def _capture(self, row, deadline):
+    async def _capture(self, row, deadline, session):
         async with self.lock:
             rows = await self.store.async_load() or []
             await self.store.async_save(([row] + rows)[:20])
         try:
             async with asyncio.timeout_at(deadline):
-                image = await self.coordinator.stream.async_ring_image(row["entrance"], deadline)
+                image = await self.coordinator.stream.async_ring_image(session)
         except (TimeoutError, RuntimeError) as err:
             _LOGGER.warning("Ring preview unavailable: %s", err)
             return

@@ -39,6 +39,8 @@ from .const import (
     EVENT_FACE,
     UPDATE_INTERVAL,
 )
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+
 from .events import address_matches
 from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient as SharedIconaClient
@@ -275,6 +277,12 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             entrance, ring_ts, (self._ctpp_init_ts + _VIP_ACK_TS_INCR) & 0xFFFFFFFF,
             preview_only=not self.entry.options.get(CONF_AUTO_ANSWER, False),
         )
+
+    def incoming_session_changed(self, entrance=None, session=None) -> None:
+        """Publish only a confirmed incoming media session to the native call flow."""
+        async_dispatcher_send(self.hass, f"{DOMAIN}_incoming_{self.entry.entry_id}", session is not None)
+        if session is not None:
+            self.ring_history.detected(entrance, session)
 
     async def async_answer_inbound(self) -> bool:
         """Start microphone audio for the active call."""

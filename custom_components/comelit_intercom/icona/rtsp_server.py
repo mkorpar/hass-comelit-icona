@@ -103,9 +103,12 @@ class LocalRtspServer:
         self,
         bind_host: str = "127.0.0.1",
         *,
+        incoming_available: Callable[[], bool] | None = None,
         prepare_video: Callable[[], Awaitable[None]] | None = None,
         on_last_viewer_disconnected: Callable[[LocalRtspServer], Awaitable[None]] | None = None,
     ) -> None:
+        self._incoming_available = incoming_available
+        self._incoming_viewers: set[asyncio.StreamWriter] = set()
         self._prepare_video = prepare_video
         self._on_last_viewer_disconnected = on_last_viewer_disconnected
         self._viewers: set[asyncio.StreamWriter] = set()
@@ -291,6 +294,10 @@ class LocalRtspServer:
         """Signal that no session is flowing — future PLAYs will stall until ready."""
         self._ready_event.clear()
 
+    def close_incoming_viewers(self) -> None:
+        for writer in self._incoming_viewers:
+            writer.close()
+
     def disconnect_clients(self) -> None:
         """Close all active RTSP client connections to force immediate reconnect.
 
@@ -448,9 +455,16 @@ class LocalRtspServer:
                 if is_verbose_logging():
                     _LOGGER.debug("RTSP %s from %s", method, client_host)
 
+                incoming = writer in self._incoming_viewers or url.rstrip("/").endswith("/incoming")
+                if incoming and method in ("DESCRIBE", "PLAY"):
+                    if not self._incoming_available or not self._incoming_available():
+                        writer.write(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
+                        await writer.drain()
+                        break
+                    self._incoming_viewers.add(writer)
                 if method in ("DESCRIBE", "PLAY") and writer not in self._viewers:
                     self._viewers.add(writer)
-                    if self._prepare_video is not None:
+                    if not incoming and self._prepare_video is not None:
                         # Return SDP immediately. Register PLAY before the panel
                         # emits its first keyframe, including on a slow reopen.
                         prepare_task = asyncio.create_task(prepare())
@@ -558,6 +572,7 @@ class LocalRtspServer:
                     )
             with contextlib.suppress(Exception):
                 writer.close()
+            self._incoming_viewers.discard(writer)
             if writer in self._viewers:
                 self._viewers.remove(writer)
                 if self._running and not self._viewers and self._on_last_viewer_disconnected:
