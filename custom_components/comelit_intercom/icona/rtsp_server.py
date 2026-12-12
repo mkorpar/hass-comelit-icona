@@ -38,6 +38,7 @@ import logging
 import socket
 import struct
 import time
+from urllib.parse import urlsplit
 from collections.abc import Awaitable, Callable
 
 from .const import is_audio_enabled, is_verbose_logging
@@ -103,7 +104,7 @@ class LocalRtspServer:
         self,
         bind_host: str = "127.0.0.1",
         *,
-        incoming_available: Callable[[], bool] | None = None,
+        incoming_available: Callable[[str], bool] | None = None,
         prepare_video: Callable[[], Awaitable[None]] | None = None,
         on_last_viewer_disconnected: Callable[[LocalRtspServer], Awaitable[None]] | None = None,
     ) -> None:
@@ -418,6 +419,8 @@ class LocalRtspServer:
         registered = False
         prepare_task: asyncio.Task | None = None
 
+        incoming_path = None
+
         async def prepare() -> None:
             try:
                 await self._prepare_video()
@@ -455,9 +458,11 @@ class LocalRtspServer:
                 if is_verbose_logging():
                     _LOGGER.debug("RTSP %s from %s", method, client_host)
 
-                incoming = writer in self._incoming_viewers or url.rstrip("/").endswith("/incoming")
+                incoming = self._incoming_available is not None
                 if incoming and method in ("DESCRIBE", "PLAY"):
-                    if not self._incoming_available or not self._incoming_available():
+                    if incoming_path is None:
+                        incoming_path = urlsplit(url).path
+                    if not self._incoming_available(incoming_path):
                         writer.write(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
                         await writer.drain()
                         break

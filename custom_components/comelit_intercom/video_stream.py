@@ -12,9 +12,7 @@ CTPP registrations on one ViP identity make the device drop video after ~3s).
 Before starting a session the manager pauses the doorbell VIP listener (which
 reads from the same CTPP channel), and resumes it once video stops/idles.
 
-The call starts lazily on first use, is kept alive while anything is watching
-(an RTSP client) or recently asked for a still, is recycled if its media stalls
-(the device dropped it), and is stopped after a short idle period.
+Only an incoming entrance invitation can start a video session.
 """
 
 from __future__ import annotations
@@ -26,12 +24,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 
 from .icona.client import IconaBridgeClient as SharedIconaClient
 from .icona.models import DeviceConfig
 from .icona.rtsp_server import LocalRtspServer
-from .icona.video_call import VideoCallBusy, VideoCallSession, VideoMediaTimeout
+from .icona.video_call import VideoCallSession
 
 if TYPE_CHECKING:
     from .coordinator import ComelitDataUpdateCoordinator
@@ -51,7 +48,7 @@ _SNAPSHOT_TIMEOUT = 8.0
 
 
 class ComelitStreamManager:
-    """Owns one persistent RTSP server and a single on-demand ViP video call."""
+    """Owns one persistent RTSP server and a single incoming ViP video call."""
 
     def __init__(
         self,
@@ -76,7 +73,6 @@ class ComelitStreamManager:
         self._server: LocalRtspServer | None = None
         self._session: VideoCallSession | None = None
         self._entrance: str | None = None
-        self._requested_entrance: str | None = None
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
         self._invited_entrance: str | None = None
@@ -87,13 +83,6 @@ class ComelitStreamManager:
         self._ring_preview: VideoCallSession | None = None
         self._answered_session: VideoCallSession | None = None
         self._last_use = 0.0
-        self._last_video_recovery = float("-inf")
-        self._next_viewer_attempt = 0.0
-        self._msvf_udp_port = 0
-        # Loop time of the last live-view (stream_source) request — distinct
-        # from _last_use (which snapshots also bump). Used to avoid dropping a
-        # snapshot-only preview call out from under a concurrent live viewer.
-        self._last_stream_request = 0.0
 
     @property
     def session_active(self) -> bool:
@@ -104,63 +93,30 @@ class ComelitStreamManager:
         self._last_use = self.hass.loop.time()
 
     async def async_stream_source(self, entrance: str) -> str | None:
-        """Return the RTSP URL, preparing multi-entrance streams eagerly."""
-        await self._wait_for_preload(entrance)
+        """Expose a listener that only serves invitations for this entrance."""
         async with self._lock:
-            try:
-                entrances = (self._vip() or {}).get("user-parameters", {}).get("entrance-address-book", [])
-                if len(entrances) == 1:
-                    await self._ensure_server()
-                    self._requested_entrance = entrance
-                    return self._server.rtsp_url
-                await self._ensure(entrance)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Failed to start live video call: %s", err)
-                await self._stop_session("start failure")
-                return None
-            self._touch()
-            self._last_stream_request = self.hass.loop.time()
-            url = self._server.rtsp_url if self._server else None
-            _LOGGER.debug("stream_source(%s) -> %s", entrance, url)
-            return url
+            await self._ensure_server()
+            return self._server.rtsp_url + "/entrance/" + entrance
 
     async def async_get_image(
         self, entrance: str, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a fresh JPEG still from the shared call."""
         await self._wait_for_preload(entrance)
-        async with self._lock:
-            try:
-                await self._ensure(entrance)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Snapshot: failed to start video call: %s", err)
-                await self._stop_session("snapshot start failure")
-                return None
-            self._touch()
-            rx = self._session.rtp_receiver if self._session else None
-            if rx is None:
-                return None
-            try:
-                jpeg = await rx.get_jpeg_frame(timeout=_SNAPSHOT_TIMEOUT)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("Snapshot decode failed: %s", err)
-                jpeg = None
-            if jpeg is None:
-                # No fresh frame → the call likely died; drop it so the next
-                # request starts a clean one instead of returning a frozen frame.
-                _LOGGER.debug("Snapshot: no fresh frame, recycling call")
-                await self._stop_session("no fresh frame")
-            else:
-                _LOGGER.debug("Snapshot: %d byte JPEG", len(jpeg))
-            return jpeg
+        session = self._incoming_session
+        if session is None or entrance != self._entrance:
+            return None
+        return await self.async_ring_image(session)
+
+    def _can_view_incoming(self, path: str) -> bool:
+        return (self.session_active and self._session is self._incoming_session
+                and path.rstrip("/") in ("/intercom/incoming", f"/intercom/entrance/{self._entrance}"))
 
     # --- lifecycle -------------------------------------------------------
 
     async def _ensure_server(self) -> None:
         if self._server is None:
             server = LocalRtspServer(
-                prepare_video=self._prepare_requested_video,
-                incoming_available=lambda: self.session_active and self._session is self._incoming_session,
+                incoming_available=self._can_view_incoming,
                 on_last_viewer_disconnected=self._on_last_viewer_disconnected,
             )
             await server.start()
@@ -179,134 +135,6 @@ class ComelitStreamManager:
             ):
                 await self._stop_session("last RTSP viewer disconnected")
                 _LOGGER.debug("Comelit call released after the last RTSP viewer disconnected")
-
-    async def _prepare_requested_video(self) -> None:
-        # The RTSP handler cancels this coroutine when its viewer disconnects.
-        # Keep the existing transport through a media timeout, so go2rtc can
-        # deliver the first frame without closing and re-opening its producer.
-        while True:
-            await self._wait_for_preload(self._requested_entrance)
-            async with self._lock:
-                if self._requested_entrance is None:
-                    return
-                delay = self._next_viewer_attempt - self.hass.loop.time()
-                if delay <= 0:
-                    try:
-                        await self._ensure(self._requested_entrance)
-                    except VideoMediaTimeout as err:
-                        await self._stop_session("viewer waiting for video")
-                        self._next_viewer_attempt = self.hass.loop.time() + 1
-                        _LOGGER.info("%s; retrying while the RTSP viewer is connected", err)
-                        delay = 1
-                    except Exception as err:
-                        _LOGGER.error("Failed to start live video call: %s", err)
-                        await self._stop_session("start failure")
-                        raise
-                    else:
-                        self._touch()
-                        self._last_stream_request = self.hass.loop.time()
-                        return
-            await asyncio.sleep(delay)
-
-    async def _ensure(self, entrance: str) -> None:
-        """Start the RTSP server + shared call to *entrance* if not already up."""
-        await self._ensure_server()
-
-        if (
-            self._session is None
-            or not self._session.active
-            or self._entrance != entrance
-        ):
-            if self._invited_entrance == entrance and self.hass.loop.time() < self._invitation_deadline:
-                raise RuntimeError("Incoming video is unavailable")
-            if self._session is not None:
-                _LOGGER.debug(
-                    "Recreating call (active=%s, entrance %s->%s)",
-                    self._session.active,
-                    self._entrance,
-                    entrance,
-                )
-            # Don't resume the listener between stop and immediate restart —
-            # _start_session pauses it again right away.
-            await self._stop_session("restart", resume_listener=False)
-            try:
-                try:
-                    await self._start_session(entrance)
-                except VideoMediaTimeout as err:
-                    _LOGGER.info("%s; retrying the Comelit video call once", err)
-                    await self._stop_session("startup without video", resume_listener=False)
-                    now = self.hass.loop.time()
-                    if self._coordinator.server_info.get("model") == "MSVF":
-                        if now - self._last_video_recovery < _IDLE_TIMEOUT:
-                            raise
-                        self._last_video_recovery = now
-                        await self._coordinator.async_refresh_shared_for_video()
-                    await self._start_session(entrance)
-            except asyncio.CancelledError:
-                await self._stop_session("startup cancelled")
-                raise
-            self._arm_idle_monitor()
-        else:
-            _LOGGER.debug("Reusing existing call to %s", entrance)
-
-    async def _start_session(self, entrance: str) -> None:
-        # Reuse the coordinator's single shared, authenticated ICONA client and
-        # its already-open CTPP registration — never open a second connection
-        # or a second CTPP (two CTPP registrations make the device drop video).
-        client = self._get_shared_client()
-        if client is None or not client.connected:
-            raise RuntimeError("shared ICONA connection not available")
-
-        # Pause the doorbell VIP listener so it stops consuming CTPP messages
-        # meant for the video session. CTPP/CSPB stay open and are reused by
-        # the session directly; the listener is resumed on stop/idle.
-        events = self._coordinator.events_manager
-        if events is not None:
-            with contextlib.suppress(Exception):
-                await events.async_pause_local()
-
-        # Serialise CTPP negotiation with any other CTPP user (device only
-        # handles one negotiation at a time).
-        async with self._coordinator.ctpp_lock:
-            vip = self._vip() or {}
-            config = DeviceConfig(
-                apt_address=vip.get("apt-address", ""),
-                apt_subaddress=vip.get("apt-subaddress", 0),
-                caller_address=entrance,
-            )
-            self._server.reset()
-            # Forward any ring seen on CTPP during the call to the events
-            # manager — the doorbell listener is paused while video holds the
-            # channel, so this keeps mid-call rings from being lost.
-            on_ring = None
-            if events is not None:
-                on_ring = events.handle_ring
-            self._session = VideoCallSession(
-                client,
-                config,
-                auto_timeout=False,
-                rtsp_server=self._server,
-                on_ring=on_ring,
-                device_model=self._coordinator.server_info.get("model", ""),
-            )
-            try:
-                await self._session.start(local_udp_port=self._msvf_udp_port)
-            except VideoCallBusy:
-                entry = self._coordinator.entry
-                entity_id = er.async_get(self.hass).async_get_entity_id(
-                    "camera", "comelit_intercom", f"{entry.unique_id}_camera_{entrance}"
-                )
-                if entity_id:
-                    self.hass.bus.async_fire("comelit_intercom_video_busy", {"entity_id": entity_id})
-                raise
-            finally:
-                if self._session.local_udp_port:
-                    self._msvf_udp_port = self._session.local_udp_port
-        self._server.mark_ready()
-        self._entrance = entrance
-        _LOGGER.info("Live video call started to entrance %s", entrance)
-
-    # --- inbound (device-initiated ring answer) --------------------------
 
     async def _wait_for_preload(self, entrance: str | None = None) -> None:
         task = self._preload_task
@@ -335,11 +163,6 @@ class ComelitStreamManager:
         preview_only: bool = False, deadline: float | None = None,
     ) -> bool:
         """Answer a device-initiated ring and start two-way media.
-
-        Mirrors the outbound _start_session flow (pause listener, reuse shared
-        client + held CTPP, hold the RTSP server) but drives the PCAP-verified
-        20-step inbound answer sequence instead of the outbound one. Returns
-        True on success.
 
         preview_only: grab the stream WITHOUT sending call_accepted, so the
         entrance never shows the ring as answered (true-preview experiment).
@@ -437,23 +260,12 @@ class ComelitStreamManager:
                 return False
             return await session.async_open_door_on_ctpp(int(door["output-index"]))
 
-    async def async_answer_inbound(self, *, invitation_only: bool = False) -> bool:
-        """Reuse the active session, or prepare the configured entrance on demand."""
+    async def async_answer_inbound(self) -> bool:
+        """Enable talkback on the existing incoming invitation."""
         await self._wait_for_preload()
         async with self._lock:
-            if invitation_only and (not self.session_active or self._session is not self._incoming_session):
+            if not self.session_active or self._session is not self._incoming_session:
                 return False
-            started_here = not self.session_active
-            if started_here:
-                entries = (self._vip() or {}).get("user-parameters", {}).get("entrance-address-book", [])
-                entrances = {item["apt-address"] for item in entries if item.get("apt-address")}
-                if len(entrances) != 1:
-                    return False
-                try:
-                    await self._ensure(entrances.pop())
-                except BaseException:
-                    await self._stop_session("answer setup failed")
-                    raise
             session = self._session
             if session is not None and session is self._ring_preview:
                 try:
@@ -462,8 +274,6 @@ class ComelitStreamManager:
                     await self._stop_session("incoming answer failed")
                     raise
             if session is None or not session.start_talkback():
-                if started_here:
-                    await self._stop_session("answer has no panel audio channel")
                 return False
             self._touch()
             self._answered_session = session
@@ -491,54 +301,6 @@ class ComelitStreamManager:
         async with self._lock:
             if self._session is session and self._ring_preview is session:
                 await self._stop_session("unanswered ring expired")
-
-    async def async_grab_snapshot(self) -> bytes | None:
-        """Grab one JPEG from the currently-active session's receiver.
-
-        Used by the on-ring snapshot: after `async_start_inbound` has the
-        preview video flowing, pull a frame without opening a second call.
-        """
-        rx = self._session.rtp_receiver if self._session else None
-        if rx is None:
-            return None
-        try:
-            jpeg = await rx.get_jpeg_frame(timeout=_SNAPSHOT_TIMEOUT)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("On-ring snapshot decode failed: %s", err)
-            return None
-        if jpeg:
-            self._touch()
-            _LOGGER.debug("On-ring snapshot: %d byte JPEG", len(jpeg))
-        return jpeg
-
-    async def async_release_after_snapshot(
-        self, ring_at: float, grace: float = 6.0
-    ) -> None:
-        """Drop a snapshot-only preview call — unless someone is watching.
-
-        A live view shares this single session, so we must not cut it off.
-        Waits a short grace for a concurrent live view to attach; if a viewer
-        is present, or any ``stream_source`` was requested after the ring, the
-        call is left for the idle monitor to reap. The final decision is made
-        under the lock (which ``stream_source`` also holds) so it can't race a
-        viewer that attaches at the last moment.
-        """
-        loop = self.hass.loop
-        deadline = loop.time() + grace
-        while loop.time() < deadline:
-            server = self._server
-            if (server is not None and server.client_count > 0) or (
-                self._last_stream_request > ring_at
-            ):
-                return
-            await asyncio.sleep(0.5)
-        async with self._lock:
-            server = self._server
-            if server is None or server.client_count > 0:
-                return
-            if self._last_stream_request > ring_at:
-                return
-            await self._stop_session("on-ring snapshot done")
 
     async def _stop_session(self, reason: str = "", resume_listener: bool = True) -> None:
         if self._incoming_session is not None:

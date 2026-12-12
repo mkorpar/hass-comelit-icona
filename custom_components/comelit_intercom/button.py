@@ -47,5 +47,5 @@ class ComelitAnswerInvitationButton(ComelitAnswerDoorbellButton):
         self._attr_unique_id = f"{coordinator.entry.unique_id}_answer_invitation"
 
     async def async_press(self) -> None:
-        if not await self.coordinator.stream.async_answer_inbound(invitation_only=True):
+        if not await self.coordinator.stream.async_answer_inbound():
             raise HomeAssistantError("There is no incoming intercom call to answer.")
