@@ -124,7 +124,7 @@ class VipEventListener:
         apt_subaddress: int,
         on_ring: Callable[[dict], None],
         init_ts: int,
-        on_inbound_ring: Callable[[str, int], bool] | None = None,
+        on_inbound_ring: Callable[[str, int, bytes], bool] | None = None,
     ) -> None:
         self._client = client
         self._apt = apt_address
@@ -266,7 +266,7 @@ class VipEventListener:
                         ring_ts,
                     )
                 try:
-                    handled_inbound = bool(self._on_inbound_ring(entrance_addr, ring_ts))
+                    handled_inbound = bool(self._on_inbound_ring(entrance_addr, ring_ts, data))
                 except Exception:
                     _LOGGER.exception("Error in inbound ring callback")
             if not handled_inbound:

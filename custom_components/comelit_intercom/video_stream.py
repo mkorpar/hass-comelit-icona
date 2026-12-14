@@ -141,7 +141,7 @@ class ComelitStreamManager:
         if task and not task.done() and entrance in (None, self._invited_entrance):
             await asyncio.shield(task)
 
-    def preload_ring(self, entrance: str, ring_ts: int, renewal_ack_ts: int, preview_only: bool) -> bool:
+    def preload_ring(self, entrance: str, ring_ts: int, renewal_ack_ts: int, preview_only: bool, invite: bytes) -> bool:
         """Start media on the panel's invitation without dialing the entrance."""
         now = self.hass.loop.time()
         tag = ring_ts & 0xFFFF
@@ -153,14 +153,14 @@ class ComelitStreamManager:
         self._invitation_tag = tag
         deadline = self._invitation_deadline = now + 30
         self._preload_task = self._coordinator.entry.async_create_background_task(
-            self.hass, self.async_start_inbound(entrance, ring_ts, renewal_ack_ts, preview_only, deadline),
+            self.hass, self.async_start_inbound(entrance, ring_ts, renewal_ack_ts, preview_only, deadline, invite),
             "comelit-incoming-preview",
         )
         return True
 
     async def async_start_inbound(
         self, entrance: str, ring_ts: int, renewal_ack_ts: int = 0,
-        preview_only: bool = False, deadline: float | None = None,
+        preview_only: bool = False, deadline: float | None = None, invite: bytes | None = None,
     ) -> bool:
         """Answer a device-initiated ring and start two-way media.
 
@@ -213,7 +213,7 @@ class ComelitStreamManager:
                 try:
                     async with asyncio.timeout_at(deadline):
                         await session.start_inbound(
-                            entrance, ring_ts, renewal_ack_ts=renewal_ack_ts, preview_only=preview_only,
+                            entrance, ring_ts, renewal_ack_ts=renewal_ack_ts, preview_only=preview_only, invite=invite,
                         )
                         if not session.active:
                             raise RuntimeError("The entrance invitation ended during setup")
@@ -253,7 +253,7 @@ class ComelitStreamManager:
             return True
 
     async def async_unlock_live_entrance(self, door: dict) -> bool:
-        """Use the active outbound call for its matching entrance lock."""
+        """Use the active call for its matching entrance lock."""
         async with self._lock:
             session = self._session
             if session is None or not session.active or self._entrance != door.get("apt-address"):

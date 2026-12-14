@@ -266,7 +266,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # --- inbound call answer (device-initiated ring) --------------------
 
-    def _on_inbound_ring(self, entrance_addr: str, ring_ts: int) -> bool:
+    def _on_inbound_ring(self, entrance_addr: str, ring_ts: int, invite: bytes) -> bool:
         """Reserve the incoming invitation before the ring sensor requests its snapshot."""
         entrances = (self.vip_config or {}).get("user-parameters", {}).get("entrance-address-book", [])
         entrance = next((e["apt-address"] for e in entrances
@@ -275,7 +275,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         return self.stream.preload_ring(
             entrance, ring_ts, (self._ctpp_init_ts + _VIP_ACK_TS_INCR) & 0xFFFFFFFF,
-            preview_only=not self.entry.options.get(CONF_AUTO_ANSWER, False),
+            preview_only=not self.entry.options.get(CONF_AUTO_ANSWER, False), invite=invite,
         )
 
     def incoming_session_changed(self, entrance=None, session=None) -> None:
@@ -818,7 +818,6 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if (
             self.server_info.get("model") == "MSVF"
-            and self.server_info.get("version") == "2.1.4"
             and self._is_peer_door(door)
             and await self.stream.async_unlock_live_entrance(door)
         ):

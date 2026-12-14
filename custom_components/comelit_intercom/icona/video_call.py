@@ -62,6 +62,121 @@ class VideoMediaTimeout(VideoCallError):
     """The call was set up but no video arrived."""
 
 
+class _Incoming6741Call:
+    """Signaling for the connection the panel opened, through preview, answer and release."""
+
+    def __init__(self, client, channel, invite, source, entrance, ended):
+        length = int.from_bytes(invite[6:8], "big")
+        trailer = 8 + ((length + 3) & ~3)
+        if (invite[:2] != b"\xc0\x18" or invite[8:10] != b"\x00\x01"
+                or len(invite) != trailer + 24 or invite[trailer:trailer + 4] != b"\xff" * 4):
+            raise VideoCallError("Invalid entrance invitation")
+        self.client = client
+        self.channel = channel
+        self.body = invite[8:8 + length]
+        self.tag = int.from_bytes(invite[2:4], "little")
+        self.seq = invite[5]
+        self.ack = (invite[4] + 1) & 255
+        self.peer = invite[-20:-10]
+        self.source = source.encode("ascii").ljust(10, b"\0")
+        self.entrance = entrance.encode("ascii").ljust(10, b"\0")
+        self.on_end = ended
+        self.closed = False
+        self.answered = False
+        self.tx_handle = 0
+        self.audio_ready = asyncio.Event()
+        self.pending_ack = None
+        self.write_lock = asyncio.Lock()
+
+    async def send(self, body=b"", flags=0x40, confirmation=None):
+        async with self.write_lock:
+            if self.closed:
+                raise VideoCallError("The entrance call has ended")
+            seq = self.seq
+            if body:
+                self.seq = (seq + 1) & 255
+            if confirmation is not None:
+                self.pending_ack = (self.seq, confirmation)
+            header = struct.pack("<BBHBB", flags, 0x18, self.tag ^ 0x80, seq, self.ack)
+            frame = header + struct.pack(">H", len(body)) + body + bytes(-len(body) % 4)
+            await self.client.send_binary(self.channel, frame + b"\xff" * 4 + self.source + self.peer)
+
+    async def read(self):
+        try:
+            while not self.closed:
+                data = await self.channel.response_queue.get()
+                if len(data) < 32 or data[1] != 0x18:
+                    continue
+                tag = int.from_bytes(data[2:4], "little")
+                length = int.from_bytes(data[6:8], "big")
+                if len(data) != 32 + ((length + 3) & ~3):
+                    continue
+                if tag != self.tag:
+                    if data[0] == 0x60 and length == 0x10:
+                        # Keep the independent registration alive during the call.
+                        ts = device_request_ack_timestamp(int.from_bytes(data[2:6], "little"), bool(length))
+                        trailer = data[-24:-20] + data[-10:] + data[-20:-10]
+                        await self.client.send_binary(self.channel, struct.pack("<HIH", 0x1800, ts, 0) + trailer)
+                    continue
+                body = data[8:8+length]
+                if body:
+                    self.ack = (data[4] + 1) & 255
+                if body or data[0] == 0x40:
+                    await self.send(flags=0)
+                if self.pending_ack and data[0] == 0 and not body:
+                    seq, confirmed = self.pending_ack
+                    if data[5] == seq:
+                        confirmed.set()
+                if body.startswith(b"\x00\x0e") or data[0] & 0x20:
+                    await self.send(flags=0x20)
+                    break
+                if self.answered and len(body) >= 10 and body[:3] == b"\x00\x11\x18":
+                    self.tx_handle = int.from_bytes(body[8:10], "little")
+                    if self.tx_handle:
+                        self.audio_ready.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.warning("Incoming intercom signaling stopped", exc_info=True)
+        finally:
+            self.closed = True
+            self.audio_ready.set()
+            self.on_end()
+
+    async def answer(self, audio_handle, video_body):
+        self.answered = True
+        await self.send(bytes.fromhex("000c000000000000"))
+        offer = bytes.fromhex("0011180200000000") + struct.pack("<H", audio_handle)
+        await self.send(offer)
+        try:
+            await asyncio.wait_for(self.audio_ready.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
+        except TimeoutError as err:
+            raise VideoCallError("The panel did not offer a microphone channel after Answer") from err
+        if self.closed or not self.tx_handle:
+            raise VideoCallError("The entrance ended the call before audio was ready")
+        await self.send(b"\x00\x70" + self.entrance + b"\x01\x00")
+        await self.send(offer)
+        await self.send(video_body)
+        return self.tx_handle
+
+    async def unlock(self, relay):
+        if not self.answered or self.closed:
+            raise VideoCallError("Answer the entrance call before unlocking")
+        confirmed = asyncio.Event()
+        try:
+            await self.send(b"\x00\x2d" + self.entrance + bytes([relay]), confirmation=confirmed)
+            await asyncio.wait_for(confirmed.wait(), timeout=3.0)
+        except TimeoutError as err:
+            raise VideoCallError("No acknowledgement for the entrance unlock") from err
+        finally:
+            self.pending_ack = None
+        return True
+
+    async def finish(self):
+        if self.answered and not self.closed:
+            await self.send(b"\x00\x0e\x00", flags=0x60)
+
+
 class VideoCallSession:
     """Manages the TCP signaling and UDP video for a video call.
 
@@ -123,6 +238,7 @@ class VideoCallSession:
         self._ctpp_task: asyncio.Task | None = None
         self._answer_task: asyncio.Task | None = None
         self._active = False
+        self._incoming_call: _Incoming6741Call | None = None
         self._incoming_ended = False
         self._release_observer = None
         self._accept_preview: Callable[[], Awaitable[None]] | None = None
@@ -641,6 +757,11 @@ class VideoCallSession:
         timeout, awaiting a cancelled task stuck on a dead TCP connection can
         freeze the event loop for 30-40s (observed on Python 3.14/aarch64).
         """
+        incoming, self._incoming_call = self._incoming_call, None
+        if incoming and self._client.connected:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(1):
+                    await incoming.finish()
         self._active = False
         if self._release_observer is not None and self._client.video_start_response is self._release_observer:
             self._client.video_start_response = None
@@ -1097,7 +1218,7 @@ class VideoCallSession:
 
     async def start_inbound(
         self, entrance_addr: str, ring_ts: int, renewal_ack_ts: int = 0,
-        preview_only: bool = False,
+        preview_only: bool = False, invite: bytes | None = None,
     ) -> RtpReceiver:  # noqa: C901
         """Execute the inbound call answer sequence (PCAP2-verified, steps 1-20).
 
@@ -1131,6 +1252,11 @@ class VideoCallSession:
             ctpp = client.get_channel("CTPP")
             if ctpp is None:
                 raise VideoCallError("No held CTPP channel for inbound answer")
+
+            if self._is_6741w:
+                if not invite:
+                    raise VideoCallError("Missing entrance invitation")
+                return await self._start_6741_invitation(ctpp, invite, our_addr, entrance_addr, preview_only)
 
             def observe_release(packet: bytes) -> bool:
                 if (len(packet) >= 12 and packet[:2] in (b"\x40\x18", b"\x60\x18")
@@ -1328,6 +1454,50 @@ class VideoCallSession:
                     task.cancel()
             await asyncio.gather(*channel_tasks, return_exceptions=True)
 
+    async def _start_6741_invitation(self, ctpp, invite, our_addr, entrance, preview_only):
+        client = self._client
+        def ended():
+            self._incoming_ended = True
+            if self._active and self._on_call_end:
+                self._on_call_end()
+
+        call = self._incoming_call = _Incoming6741Call(client, ctpp, invite, our_addr, entrance, ended)
+        await call.send(flags=0)
+        await call.send(call.body)
+        await call.send(bytes.fromhex("0003490027000000"))
+        self._ctpp_task = asyncio.create_task(call.read())
+        client.register_placeholder_channel("RTPC_DEVICE")
+        udp = await client.open_channel("UDPM", ChannelType.UAUT, trailing_byte=1)
+        audio = await client.open_channel("RTPC", ChannelType.UAUT, trailing_byte=1)
+        video = await client.open_channel("RTPC2", ChannelType.UAUT, trailing_byte=1, wire_name="RTPC")
+        token = int.from_bytes(udp.open_response_body[16:18], "little")
+        rx = self._rtp_receiver = RtpReceiver(client.host, client.port, control_req_id=udp.server_channel_id,
+                                              media_req_id=video.server_channel_id, udpm_token=token)
+        rx.set_tcp_audio_writer(client.write_media)
+        rx.set_audio_req_id(audio.server_channel_id)
+        if self._rtsp_server is None:
+            self._rtsp_server = LocalRtspServer()
+            await self._rtsp_server.start()
+        server = self._rtsp_server
+        rx.attach_rtsp_queues(server.nal_queue, server.audio_queue, rtp_queue=server.rtp_queue)
+        rx.attach_backchannel_queue(server.backchannel_queue)
+        await rx.start_control()
+        rx.start_keepalive()
+        await rx.start_media()
+        self._tcp_task = asyncio.create_task(self._tcp_inbound_media_router(client, audio, video, rx))
+        request = encode_video_config(our_addr, entrance, video.server_channel_id, 0, width=320, height=240)
+        video_body = request[8:8 + int.from_bytes(request[6:8], "big")]
+        await call.send(video_body)
+        self._active = True
+
+        async def answer():
+            self._device_rtpc_req_id = await call.answer(audio.server_channel_id, video_body)
+            rx.start_audio_sender(self._device_rtpc_req_id)
+        self._accept_preview = answer
+        if not preview_only:
+            await self.accept_preview()
+        return rx
+
     async def accept_preview(self) -> None:
         """Continue the incoming handshake on the already streaming channels."""
         accept, self._accept_preview = self._accept_preview, None
@@ -1339,31 +1509,21 @@ class VideoCallSession:
         our_addr: str, our_base_addr: str, call_counter: int, renewal_ack_ts: int,
     ) -> None:
         client = self._client
-        # A 6741W enables voice after the call is answered. Request entrance
-        # audio again on the existing RTPC channel during that transition.
-        if self._is_6741w:
-            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-            await client.send_binary(ctpp, encode_call_accepted(our_addr, our_base_addr, call_counter))
-            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-            await client.send_binary(
-                ctpp, encode_rtpc_link(our_addr, our_base_addr, rtpc1.server_channel_id, call_counter)
-            )
-        else:
-            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-            await client.send_binary(
-                ctpp, encode_answer_peer(our_addr, our_base_addr, call_counter, inbound=True)
-            )
+        call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+        await client.send_binary(
+            ctpp, encode_answer_peer(our_addr, our_base_addr, call_counter, inbound=True)
+        )
 
-            # Step 14: call_accepted sent TO device (reversed from outbound, PCAP2-verified)
-            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-            await client.send_binary(ctpp, encode_call_accepted(our_addr, our_base_addr, call_counter))
+        # Step 14: call_accepted sent TO device (reversed from outbound, PCAP2-verified)
+        call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
+        await client.send_binary(ctpp, encode_call_accepted(our_addr, our_base_addr, call_counter))
 
         # Step 15: Drain CTPP — ACK 0x1840/0x000A (rtpc_link) + 0x1840/0x000E (peer)
         # using transform(device_ts). Device opens its RTPC only AFTER receiving these ACKs.
         acked_rtpc_link = False
         acked_peer = False
         drain_deadline = asyncio.get_running_loop().time() + 10.0
-        while not (acked_rtpc_link and (self._is_6741w or acked_peer)):
+        while not (acked_rtpc_link and acked_peer):
             remaining = drain_deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
@@ -1382,15 +1542,8 @@ class VideoCallSession:
                 _rb[2], _rb[3] = _rb[3], (_rb[2] + 1) & 0xFF
                 ack_ts = struct.unpack("<I", bytes(_rb))[0]
                 await client.send_binary(ctpp, encode_call_response_ack(our_addr, our_base_addr, ack_ts))
-                if self._is_6741w and (ack_ts & 0xFFFF) == (call_counter & 0xFFFF):
-                    call_counter = (call_counter & 0x00FFFFFF) | (ack_ts & 0xFF000000)
                 if action == 0x000A:
-                    if not self._is_6741w:
-                        acked_rtpc_link = True
-                    elif (len(data) >= 18 and data[8:11] == b"\x00\x11\x18"
-                          and (dev_ts & 0xFF7F) == (call_counter & 0xFF7F)):
-                        self._device_rtpc_req_id = struct.unpack_from("<H", data, 16)[0]
-                        acked_rtpc_link = bool(self._device_rtpc_req_id)
+                    acked_rtpc_link = True
                 elif action == 0x000E:
                     acked_peer = True
             elif msg_type == 0x1860 and action == 0x0010 and renewal_ack_ts:
@@ -1401,14 +1554,6 @@ class VideoCallSession:
                     ctpp,
                     encode_call_response_ack(our_addr, our_base_addr, renewal_ack_ts, prefix=0x1820),
                 )
-
-        if self._is_6741w:
-            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-            await client.send_binary(ctpp, encode_answer_peer(our_addr, our_base_addr, call_counter, inbound=True))
-            call_counter = (call_counter + _CTR_INCR_BYTE4) & 0xFFFFFFFF
-            await client.send_binary(
-                ctpp, encode_rtpc_link(our_addr, our_base_addr, rtpc1.server_channel_id, call_counter)
-            )
 
         # Step 16: Wait for device to open its RTPC channel
         try:
@@ -1495,6 +1640,8 @@ class VideoCallSession:
 
     async def async_open_door_on_ctpp(self, relay_index: int) -> bool:
         """Open the current 6741W entrance and wait for its CTPP acknowledgement."""
+        if self._incoming_call is not None:
+            return await self._incoming_call.unlock(relay_index)
         if self._outbound_call is None or not self._active:
             return False
         ctpp, our_addr, entrance = self._outbound_call
