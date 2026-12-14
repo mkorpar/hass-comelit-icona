@@ -84,6 +84,9 @@ class RtpReceiver:
         self._port = port
         self._control_req_id = control_req_id
         self._media_req_id = media_req_id
+        self._incoming_call_audio = False
+        self._panel_audio_tcp: bool | None = None
+        self._mic_frames_sent = 0
         self._audio_device_req_id = 0
         self._audio_req_id = 0  # RTPC1 channel id — set after RTPC channels open
         self._udpm_token = udpm_token
@@ -184,7 +187,7 @@ class RtpReceiver:
         if is_verbose_logging():
             _LOGGER.debug("Backchannel queue attached")
 
-    def set_tcp_audio_writer(self, write: Callable[[bytes], bool]) -> None:
+    def set_tcp_audio_writer(self, write: Callable[[bytes], bool], *, incoming: bool = False) -> None:
         """Send talk-back audio over the ICONA TCP connection while media runs over TCP.
 
         On a 6741W the panel never answers our UDP control packets and streams
@@ -195,6 +198,7 @@ class RtpReceiver:
         were heard at the door and picked up by the panel's own microphone).
         """
         self._tcp_audio_write = write
+        self._incoming_call_audio = incoming
 
     async def start_control(self, local_port: int = 0) -> int:
         """Open UDP socket and send 2 discovery packets.
@@ -307,7 +311,7 @@ class RtpReceiver:
                 rtp_header = struct.pack(
                     ">BBHII",
                     0x80,  # V=2, P=0, X=0, CC=0
-                    0x08,  # M=0, PT=8 (PCMA G.711 A-law)
+                    0x88 if seq == 0 else 0x08,  # mark the first PCMA talkspurt
                     seq & 0xFFFF,
                     ts & 0xFFFFFFFF,
                     ssrc,
@@ -317,7 +321,12 @@ class RtpReceiver:
                 )
                 packet = icona_prefix + rtp_header + payload
                 sent = False
-                over_tcp = self._tcp_audio_write is not None and self._tcp_media_packet_count > 0
+                # On an incoming call the panel opens a TCP audio channel.
+                # Video can arrive over UDP while voice uses TCP.
+                over_tcp = self._tcp_audio_write is not None and (
+                    self._panel_audio_tcp is not False if self._incoming_call_audio
+                    else self._tcp_media_packet_count > 0
+                )
                 if over_tcp:
                     sent = self._tcp_audio_write(packet)
                 elif self._transport:
@@ -325,6 +334,7 @@ class RtpReceiver:
                     sent = True
                 if sent:
                     self._audio_sent_count += 1
+                    self._mic_frames_sent += int(has_mic)
                     if has_mic and not mic_forwarded:
                         _LOGGER.debug("Forwarding microphone audio over %s", "TCP" if over_tcp else "UDP")
                         mic_forwarded = True
@@ -412,6 +422,8 @@ class RtpReceiver:
         if self._tcp_media_packet_count == 1:
             if is_verbose_logging():
                 _LOGGER.info("Media transport = TCP (RTPC2): first packet %d bytes", len(data))
+        if data[0] >> 6 == 2 and (data[1] & 127) in (0, 8):
+            self._panel_audio_tcp = True
         self._process_rtp(data)
 
     def _on_udp_packet(self, data: bytes) -> None:
@@ -427,7 +439,7 @@ class RtpReceiver:
         # routes to the audio or H.264 pipeline by RTP payload type.
         if req_id == self._media_req_id or (
             self._audio_req_id and req_id == self._audio_req_id
-        ):
+        ) or (self._incoming_call_audio and self._audio_device_req_id and req_id == self._audio_device_req_id):
             # Strip 8-byte ICONA header AND Comelit trailer using body_len
             body_len = struct.unpack_from("<H", data, 2)[0]
             raw_rtp = data[HEADER_SIZE : HEADER_SIZE + body_len]
@@ -443,6 +455,8 @@ class RtpReceiver:
 
             # Parse RTP header and extract NAL units
             if len(raw_rtp) >= 13:
+                if raw_rtp[0] >> 6 == 2 and (raw_rtp[1] & 127) in (0, 8):
+                    self._panel_audio_tcp = False
                 self._process_rtp(raw_rtp)
 
         elif req_id == self._control_req_id:
@@ -765,6 +779,9 @@ class RtpReceiver:
         shutdown without risking a 30-40s hang if a task is stuck in C
         code (PyAV decode) or on a dead socket.
         """
+        if self._incoming_call_audio:
+            _LOGGER.info("Incoming audio totals: entrance=%d, microphone=%d, sent=%d",
+                         self._audio_packet_count, self._mic_frames_sent, self._audio_sent_count)
         self._running = False
 
         for task_attr in ("_keepalive_task", "_decode_task", "_audio_sender_task"):

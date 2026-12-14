@@ -85,6 +85,7 @@ class _Incoming6741Call:
         self.answered = False
         self.tx_handle = 0
         self.audio_ready = asyncio.Event()
+        self.answer_confirmed = asyncio.Event()
         self.pending_ack = None
         self.write_lock = asyncio.Lock()
 
@@ -130,6 +131,8 @@ class _Incoming6741Call:
                 if body.startswith(b"\x00\x0e") or data[0] & 0x20:
                     await self.send(flags=0x20)
                     break
+                if self.answered and body[:2] == b"\x00\x0c":
+                    self.answer_confirmed.set()
                 if self.answered and len(body) >= 10 and body[:3] == b"\x00\x11\x18":
                     self.tx_handle = int.from_bytes(body[8:10], "little")
                     if self.tx_handle:
@@ -141,12 +144,15 @@ class _Incoming6741Call:
         finally:
             self.closed = True
             self.audio_ready.set()
+            self.answer_confirmed.set()
             self.on_end()
 
     async def answer(self, audio_handle, video_body):
         self.answered = True
         await self.send(bytes.fromhex("000c000000000000"))
-        offer = bytes.fromhex("0011180200000000") + struct.pack("<H", audio_handle)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.answer_confirmed.wait(), timeout=1.0)
+        offer = bytes.fromhex("0011180200000000") + struct.pack("<Hxx", audio_handle)
         await self.send(offer)
         try:
             await asyncio.wait_for(self.audio_ready.wait(), timeout=VIDEO_RESPONSE_TIMEOUT)
@@ -1466,14 +1472,14 @@ class VideoCallSession:
         await call.send(call.body)
         await call.send(bytes.fromhex("0003490027000000"))
         self._ctpp_task = asyncio.create_task(call.read())
-        client.register_placeholder_channel("RTPC_DEVICE")
+        panel_audio = client.register_placeholder_channel("RTPC_DEVICE")
         udp = await client.open_channel("UDPM", ChannelType.UAUT, trailing_byte=1)
         audio = await client.open_channel("RTPC", ChannelType.UAUT, trailing_byte=1)
         video = await client.open_channel("RTPC2", ChannelType.UAUT, trailing_byte=1, wire_name="RTPC")
         token = int.from_bytes(udp.open_response_body[16:18], "little")
         rx = self._rtp_receiver = RtpReceiver(client.host, client.port, control_req_id=udp.server_channel_id,
                                               media_req_id=video.server_channel_id, udpm_token=token)
-        rx.set_tcp_audio_writer(client.write_media)
+        rx.set_tcp_audio_writer(client.write_media, incoming=True)
         rx.set_audio_req_id(audio.server_channel_id)
         if self._rtsp_server is None:
             self._rtsp_server = LocalRtspServer()
@@ -1484,7 +1490,7 @@ class VideoCallSession:
         await rx.start_control()
         rx.start_keepalive()
         await rx.start_media()
-        self._tcp_task = asyncio.create_task(self._tcp_inbound_media_router(client, audio, video, rx))
+        self._tcp_task = asyncio.create_task(self._tcp_inbound_media_router(client, audio, video, rx, panel_audio))
         request = encode_video_config(our_addr, entrance, video.server_channel_id, 0, width=320, height=240)
         video_body = request[8:8 + int.from_bytes(request[6:8], "big")]
         await call.send(video_body)
@@ -1598,15 +1604,17 @@ class VideoCallSession:
         rtpc1: Channel,
         rtpc2: Channel,
         receiver: RtpReceiver,
+        panel_channel: Channel | None = None,
     ) -> None:
         """Route TCP RTP from RTPC1 (audio) and RTPC2 (video) into receiver.
 
         On inbound calls the device streams both tracks over TCP (not UDP).
         The client strips the ICONA header, so queued data is raw RTP.
         """
+        channels = (rtpc1, rtpc2, panel_channel) if panel_channel is not None else (rtpc1, rtpc2)
         try:
             while receiver.running:
-                for ch in (rtpc1, rtpc2):
+                for ch in channels:
                     try:
                         data = ch.response_queue.get_nowait()
                         if len(data) >= 12:
