@@ -136,6 +136,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.events_manager = None
 
         # --- shared persistent ICONA connection (single CTPP owner) ---------
+        self._incoming_active = False
         self._shared_client: SharedIconaClient | None = None
         # Serialises CTPP negotiation: only one of {open, video-start} at a time.
         self._ctpp_lock = asyncio.Lock()
@@ -278,8 +279,16 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             preview_only=not self.entry.options.get(CONF_AUTO_ANSWER, False), invite=invite,
         )
 
+    @property
+    def call_available(self) -> bool:
+        """A confirmed invitation uses the shared connection, independent of config polling."""
+        return self.last_update_success or self._incoming_active
+
     def incoming_session_changed(self, entrance=None, session=None) -> None:
         """Publish only a confirmed incoming media session to the native call flow."""
+        self._incoming_active = session is not None
+        if not self.last_update_success:
+            self.async_update_listeners()
         async_dispatcher_send(self.hass, f"{DOMAIN}_incoming_{self.entry.entry_id}", session is not None)
         if session is not None:
             self.ring_history.detected(entrance, session)
@@ -727,6 +736,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 attempt += 1
                 try:
                     await self._connect_shared()
+                    if not self.last_update_success:
+                        self.hass.async_create_task(self.async_request_refresh())
                     _LOGGER.info("Shared connection re-established (after %d attempt(s))", attempt)
                     return
                 except Exception as err:  # noqa: BLE001

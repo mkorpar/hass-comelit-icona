@@ -27,6 +27,10 @@ class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
 
     _attr_name = "Answer doorbell"
 
+    @property
+    def available(self) -> bool:
+        return self.coordinator.call_available
+
     def __init__(self, coordinator: ComelitDataUpdateCoordinator) -> None:
         """Initialize the answer doorbell button entity."""
         super().__init__(coordinator)

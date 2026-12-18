@@ -70,6 +70,10 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
     _attr_icon = "mdi:doorbell-video"
     _attr_supported_features = CameraEntityFeature.STREAM
 
+    @property
+    def available(self) -> bool:
+        return self.coordinator.call_available
+
     def __init__(
         self,
         coordinator: ComelitDataUpdateCoordinator,
@@ -102,6 +106,7 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
 
     async def async_added_to_hass(self) -> None:
         """Wire ring + fresh-snapshot signals."""
+        await super().async_added_to_hass()
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,

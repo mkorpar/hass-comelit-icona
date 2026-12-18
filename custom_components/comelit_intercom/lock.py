@@ -73,7 +73,7 @@ class ComelitDoorLock(_ComelitOpenerLock):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success and self._door.get("name") in [
+        return self.coordinator.call_available and self._door.get("name") in [
             d.get("name") for d in self.coordinator.data.get("doors", [])
         ]
 
