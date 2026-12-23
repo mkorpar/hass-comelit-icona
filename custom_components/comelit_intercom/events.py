@@ -155,9 +155,11 @@ class ComelitEventsManager:
         try:
             await listener.start()
             self._local = listener
+            self.coordinator.record_event("listener_attached")
             _LOGGER.debug("Local doorbell listener attached")
             await self._evaluate()
         except Exception:  # noqa: BLE001
+            self.coordinator.record_event("listener_failed")
             _LOGGER.warning("Failed to attach local doorbell listener", exc_info=True)
             self._local = None
             await self._evaluate()
@@ -178,10 +180,11 @@ class ComelitEventsManager:
             self._local = None
             _LOGGER.debug("Local doorbell listener paused for video")
 
-    async def async_resume_local(self) -> None:
-        """Resume the listener after a video session released the CTPP channel."""
+    async def async_resume_local(self, *, attach: bool = True) -> None:
+        """Release video ownership, deferring attachment if the socket died."""
         self._paused_for_video = False
-        await self.async_attach_local()
+        if attach:
+            await self.async_attach_local()
 
     async def _stop_local(self) -> None:
         if self._local is not None:

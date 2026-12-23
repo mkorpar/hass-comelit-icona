@@ -72,6 +72,7 @@ class ComelitStreamManager:
         self._coordinator = coordinator
         self._server: LocalRtspServer | None = None
         self._session: VideoCallSession | None = None
+        self._call_number = 0
         self._entrance: str | None = None
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
@@ -88,6 +89,16 @@ class ComelitStreamManager:
     def session_active(self) -> bool:
         """True while a video/inbound session holds the shared connection."""
         return self._session is not None and self._session.active
+
+    def media_diagnostics(self) -> dict[str, int | bool]:
+        """Snapshot the current call without touching the viewer lifetime."""
+        receiver = self._session.rtp_receiver if self._session else None
+        return {
+            "call": self._call_number,
+            "active": self.session_active,
+            "viewers": self._server.client_count if self._server else 0,
+            **(receiver.media_counts() if receiver else {}),
+        }
 
     def _touch(self) -> None:
         self._last_use = self.hass.loop.time()
@@ -168,18 +179,23 @@ class ComelitStreamManager:
         entrance never shows the ring as answered (true-preview experiment).
         """
         async with self._lock:
+            self._coordinator.record_event("invitation", preview=preview_only)
             client = self._get_shared_client()
             if client is None or not client.connected:
+                self._coordinator.record_event("invitation_no_connection")
                 _LOGGER.warning("Inbound: shared ICONA connection not available")
                 return False
 
             # If a session is already up, don't stomp it.
             if self._session is not None and self._session.active:
+                self._coordinator.record_event("invitation_busy", call=self._call_number)
                 _LOGGER.debug("Inbound: a video session is already active — skipping")
                 return False
 
             await self._ensure_server()
 
+            self._call_number += 1
+            self._coordinator.record_event("inbound_start", call=self._call_number, preview=preview_only)
             # Pause the doorbell listener so the answer sequence owns CTPP.
             events = self._coordinator.events_manager
             if events is not None:
@@ -201,11 +217,17 @@ class ComelitStreamManager:
                             self.hass, self._stop_released_invitation(session), "comelit-invitation-ended"
                         )
 
+                call_number = self._call_number
+
+                def observe(event: str) -> None:
+                    self._coordinator.record_event(event, call=call_number)
+
                 session = VideoCallSession(
                     client,
                     config,
                     auto_timeout=True,
                     on_call_end=released,
+                    on_signal=observe,
                     rtsp_server=self._server,
                     on_ring=on_ring,
                     device_model=self._coordinator.server_info.get("model", ""),
@@ -218,6 +240,7 @@ class ComelitStreamManager:
                         if not session.active:
                             raise RuntimeError("The entrance invitation ended during setup")
                 except (Exception, asyncio.CancelledError) as err:
+                    self._coordinator.record_event("inbound_failed", call=self._call_number, error=type(err).__name__)
                     _LOGGER.debug("Incoming video setup ended: %r", err)
                     with contextlib.suppress(Exception):
                         await session.stop()
@@ -245,6 +268,9 @@ class ComelitStreamManager:
             self._coordinator.incoming_session_changed(entrance, session)
             self._touch()
             self._arm_idle_monitor()
+            self._coordinator.record_event(
+                "preview_ready" if preview_only else "answer_ready", **self.media_diagnostics()
+            )
             _LOGGER.info(
                 "Inbound video %s (entrance %s)",
                 "preview started (no accept)" if preview_only else "call answered",
@@ -264,20 +290,25 @@ class ComelitStreamManager:
         """Enable talkback on the existing incoming invitation."""
         await self._wait_for_preload()
         async with self._lock:
+            self._coordinator.record_event("answer_requested", call=self._call_number)
             if not self.session_active or self._session is not self._incoming_session:
+                self._coordinator.record_event("answer_no_session", call=self._call_number)
                 return False
             session = self._session
             if session is not None and session is self._ring_preview:
                 try:
                     await session.accept_preview()
-                except BaseException:
+                except BaseException as err:
+                    self._coordinator.record_event("answer_failed", call=self._call_number, error=type(err).__name__)
                     await self._stop_session("incoming answer failed")
                     raise
             if session is None or not session.start_talkback():
+                self._coordinator.record_event("audio_unavailable", call=self._call_number)
                 return False
             self._touch()
             self._answered_session = session
             self._ring_preview = None
+            self._coordinator.record_event("answer_ready", **self.media_diagnostics())
             return True
 
     async def async_incoming_stream_source(self) -> str:
@@ -303,6 +334,8 @@ class ComelitStreamManager:
                 await self._stop_session("unanswered ring expired")
 
     async def _stop_session(self, reason: str = "", resume_listener: bool = True) -> None:
+        if self._session is not None:
+            self._coordinator.record_event("cleanup_started", reason=reason, **self.media_diagnostics())
         if self._incoming_session is not None:
             self._incoming_session = None
             self._server.close_incoming_viewers()
@@ -314,20 +347,22 @@ class ComelitStreamManager:
             idle_task.cancel()
         if self._session is not None:
             _LOGGER.debug("Stopping video call (%s)", reason)
-            with contextlib.suppress(Exception):
+            try:
                 await self._session.stop()
+            except Exception as err:
+                self._coordinator.record_event("cleanup_failed", call=self._call_number, error=type(err).__name__)
+            else:
+                self._coordinator.record_event("local_cleanup_complete", call=self._call_number)
             self._session = None
         self._entrance = None
         if self._server is not None:
             self._server.mark_not_ready()
-        # Hand the CTPP channel back to the doorbell listener. Skipped on
-        # reconnect teardown (the shared client is dead; the coordinator
-        # re-attaches the listener after it re-opens CTPP).
-        if resume_listener:
-            events = self._coordinator.events_manager
-            if events is not None:
-                with contextlib.suppress(Exception):
-                    await events.async_resume_local()
+        # Always clear the video pause. On reconnect the coordinator attaches
+        # the listener once the replacement connection has opened CTPP.
+        events = self._coordinator.events_manager
+        if events is not None:
+            with contextlib.suppress(Exception):
+                await events.async_resume_local(attach=resume_listener)
 
     async def async_stop_for_reconnect(self) -> None:
         """Stop any active session without resuming the listener.

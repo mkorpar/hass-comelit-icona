@@ -353,6 +353,18 @@ class RtpReceiver:
         except asyncio.CancelledError:
             pass
 
+    def media_counts(self) -> dict[str, int | bool]:
+        """Return transport counters, not samples. Total sent includes silence."""
+        return {
+            "video_keyframes": self._idr_count,
+            "audio_rx": self._audio_packet_count,
+            "audio_tx": self._audio_sent_count,
+            "microphone_tx": self._mic_frames_sent,
+            "sender_running": bool(self._audio_sender_task and not self._audio_sender_task.done()),
+            "tcp_rx": self._tcp_media_packet_count,
+            "udp_rx": self._udp_media_packet_count,
+        }
+
     @property
     def audio_sent_count(self) -> int:
         """Number of outbound PCMA audio frames sent to the device."""

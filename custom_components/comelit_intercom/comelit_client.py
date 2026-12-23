@@ -138,12 +138,21 @@ class IconaBridgeClient:
         except Exception:
             return False
 
-    async def shutdown(self):
-        """Close the connection"""
-        if self.writer:
-            self.writer.close()
-            await self.writer.wait_closed()
-            self.logger.info("Connection closed")
+    async def shutdown(self) -> None:
+        """Forget connection-scoped handles even if the panel reset the socket."""
+        writer, self.writer = self.writer, None
+        self.reader = None
+        self.open_channels.clear()
+        self._tap_token = None
+        if writer is None:
+            return
+        try:
+            writer.close()
+            async with asyncio.timeout(2):
+                await writer.wait_closed()
+        except OSError as err:
+            # TimeoutError is also an OSError. Preserve the request's result.
+            self.logger.debug("Configuration socket close: %s", type(err).__name__)
 
     def _create_header(self, body_length: int, request_id: int = 0) -> bytes:
         """Create 8-byte message header
@@ -226,7 +235,7 @@ class IconaBridgeClient:
 
     async def _write_packet(self, packet: bytes):
         """Write a packet to the socket"""
-        self.logger.debug(f"Writing {len(packet)} bytes: {packet.hex(' ')}")
+        self.logger.debug("Writing %d bytes", len(packet))
         self.writer.write(packet)
         await self.writer.drain()
 
@@ -245,7 +254,7 @@ class IconaBridgeClient:
         # Read body if present
         if body_length > 0:
             body = await self.reader.readexactly(body_length)
-            self.logger.debug(f"Read {len(body)} bytes: {body.hex(' ')}")
+            self.logger.debug("Read %d bytes", len(body))
 
             # Parse response based on request_id
             if request_id == 0:

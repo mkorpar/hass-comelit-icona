@@ -18,12 +18,14 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from datetime import timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -39,8 +41,6 @@ from .const import (
     EVENT_FACE,
     UPDATE_INTERVAL,
 )
-from homeassistant.helpers.dispatcher import async_dispatcher_send
-
 from .events import address_matches
 from .icona.channels import Channel, ChannelType
 from .icona.client import IconaBridgeClient as SharedIconaClient
@@ -129,7 +129,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.host = entry.data[CONF_HOST]
         self.port = entry.data.get(CONF_PORT, DEFAULT_PORT)
         self.token = entry.data[CONF_TOKEN]
-        self.client = IconaBridgeClient(self.host, self.port)
+        self.recent_events: deque[dict[str, Any]] = deque(maxlen=120)
         self.vip_config: dict[str, Any] = {}
         self.server_info: dict[str, Any] = {}
         # Set by __init__.py when doorbell events are enabled.
@@ -201,52 +201,60 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             serial_number=self.server_info.get("serial-code"),
         )
 
+    def record_event(self, event: str, **fields: str | int | bool) -> None:
+        """Keep bounded diagnostic metadata without protocol payloads or credentials."""
+        self.recent_events.append({"at_ms": time.time_ns() // 1_000_000, "event": event, **fields})
+
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch data from Comelit."""
+        """Bound each poll independently of the persistent call connection."""
+        client = IconaBridgeClient(self.host, self.port)
         try:
-            await self.client.connect()
-
-            # Authenticate
-            auth_code = await self.client.authenticate(self.token)
-            if auth_code != 200:
-                raise ConfigEntryAuthFailed(
-                    f"Authentication failed with code {auth_code}"
-                )
-
-            # Fetch device info once (model / firmware / serial).
-            if not self.server_info:
-                try:
-                    info = await self.client.get_server_info()
-                    if info:
-                        self.server_info = info
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("server-info fetch failed: %s", err)
-
-            # Get configuration
-            config = await self.client.get_config("all")
-            if not config or "vip" not in config:
-                raise UpdateFailed("Failed to get configuration from device")
-
-            self.vip_config = config["vip"]
-            user_params = self.vip_config.get("user-parameters", {})
-            doors = user_params.get("opendoor-address-book", [])
-            actuators = user_params.get("actuator-address-book", [])
-
-            return {
-                "doors": doors,
-                "actuators": actuators,
-                "vip": self.vip_config,
-            }
-
+            async with asyncio.timeout(15):
+                config = await self._read_configuration(client)
         except ConfigEntryAuthFailed:
-            # Re-raise auth errors
+            self.record_event("config_auth_rejected")
+            raise
+        except UpdateFailed:
+            self.record_event("config_failed", error="UpdateFailed")
             raise
         except Exception as err:
-            _LOGGER.error("Error communicating with Comelit device: %s", err)
-            raise UpdateFailed(f"Error communicating with device: {err}") from err
+            self.record_event("config_failed", error=type(err).__name__)
+            raise UpdateFailed(f"Comelit configuration failed ({type(err).__name__})") from err
         finally:
-            # Always close the (config-only) connection after update
-            await self.client.shutdown()
+            await client.shutdown()
+
+        self.record_event("config_ready" if self.last_update_success else "config_recovered")
+        return config
+
+    async def _read_configuration(self, client: IconaBridgeClient) -> dict[str, Any]:
+        """Only explicit authentication refusals require the user to pair again."""
+        await client.connect()
+        auth_code = await client.authenticate(self.token)
+        if auth_code in (401, 403):
+            raise ConfigEntryAuthFailed(f"Authentication failed with code {auth_code}")
+        if auth_code != 200:
+            raise UpdateFailed(f"Panel authentication unavailable ({auth_code})")
+
+        if not self.server_info:
+            try:
+                info = await client.get_server_info()
+                if info:
+                    self.server_info = info
+            except Exception as err:
+                _LOGGER.debug("server-info fetch failed: %s", type(err).__name__)
+
+        config = await client.get_config("all")
+        if not config or not isinstance(config.get("vip"), dict):
+            raise UpdateFailed("Missing ViP configuration")
+        vip = config["vip"]
+        user_params = vip.get("user-parameters", {})
+        data = {
+            "doors": user_params.get("opendoor-address-book", []),
+            "actuators": user_params.get("actuator-address-book", []),
+            "vip": vip,
+        }
+        self.vip_config = vip
+        return data
 
     # --- shared connection lifecycle ----------------------------------------
 
@@ -346,6 +354,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Face-recognition notifications (optional, never fatal): its own
         # background task, so a monitor without FRCG can't delay or break rings.
         self._start_frcg(client)
+        self.record_event("shared_ready")
 
     async def _authenticate(self, client: SharedIconaClient) -> None:
         """Authenticate the shared client via an inline UAUT access request."""
@@ -680,6 +689,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._reconnecting or self._shutdown:
             raise RuntimeError("Shared ICONA connection is already restarting")
         self._reconnecting = True
+        self.record_event("shared_reconnecting")
         self._cancel_keepalive()
         self._cancel_frcg()
         try:
@@ -710,6 +720,7 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._reconnecting:
             return
         self._reconnecting = True
+        self.record_event("shared_reconnecting")
         self._cancel_keepalive()
         self._cancel_frcg()
         try:
@@ -738,9 +749,11 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._connect_shared()
                     if not self.last_update_success:
                         self.hass.async_create_task(self.async_request_refresh())
+                    self.record_event("shared_recovered", attempts=attempt)
                     _LOGGER.info("Shared connection re-established (after %d attempt(s))", attempt)
                     return
                 except Exception as err:  # noqa: BLE001
+                    self.record_event("shared_retry", attempt=attempt, error=type(err).__name__)
                     # Drop any half-open client from the failed attempt.
                     await self._disconnect_shared_client()
                     _LOGGER.warning(

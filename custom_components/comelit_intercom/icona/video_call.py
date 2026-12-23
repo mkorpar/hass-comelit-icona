@@ -65,7 +65,7 @@ class VideoMediaTimeout(VideoCallError):
 class _Incoming6741Call:
     """Signaling for the connection the panel opened, through preview, answer and release."""
 
-    def __init__(self, client, channel, invite, source, entrance, ended):
+    def __init__(self, client, channel, invite, source, entrance, ended, observe=None):
         length = int.from_bytes(invite[6:8], "big")
         trailer = 8 + ((length + 3) & ~3)
         if (invite[:2] != b"\xc0\x18" or invite[8:10] != b"\x00\x01"
@@ -81,6 +81,7 @@ class _Incoming6741Call:
         self.source = source.encode("ascii").ljust(10, b"\0")
         self.entrance = entrance.encode("ascii").ljust(10, b"\0")
         self.on_end = ended
+        self.observe = observe or (lambda event: None)
         self.closed = False
         self.answered = False
         self.tx_handle = 0
@@ -129,13 +130,18 @@ class _Incoming6741Call:
                     if data[5] == seq:
                         confirmed.set()
                 if body.startswith(b"\x00\x0e") or data[0] & 0x20:
+                    self.observe("remote_release")
                     await self.send(flags=0x20)
                     break
                 if self.answered and body[:2] == b"\x00\x0c":
+                    if not self.answer_confirmed.is_set():
+                        self.observe("answer_confirmed")
                     self.answer_confirmed.set()
                 if self.answered and len(body) >= 10 and body[:3] == b"\x00\x11\x18":
                     self.tx_handle = int.from_bytes(body[8:10], "little")
                     if self.tx_handle:
+                        if not self.audio_ready.is_set():
+                            self.observe("audio_negotiated")
                         self.audio_ready.set()
         except asyncio.CancelledError:
             raise
@@ -150,8 +156,11 @@ class _Incoming6741Call:
     async def answer(self, audio_handle, video_body):
         self.answered = True
         await self.send(bytes.fromhex("000c000000000000"))
-        with contextlib.suppress(TimeoutError):
+        self.observe("answer_sent")
+        try:
             await asyncio.wait_for(self.answer_confirmed.wait(), timeout=1.0)
+        except TimeoutError:
+            self.observe("answer_confirmation_timeout")
         offer = bytes.fromhex("0011180200000000") + struct.pack("<Hxx", audio_handle)
         await self.send(offer)
         try:
@@ -181,6 +190,11 @@ class _Incoming6741Call:
     async def finish(self):
         if self.answered and not self.closed:
             await self.send(b"\x00\x0e\x00", flags=0x60)
+            self.observe("release_sent")
+        elif not self.answered:
+            self.observe("preview_closed")
+        else:
+            self.observe("signal_already_closed")
 
 
 class VideoCallSession:
@@ -217,7 +231,9 @@ class VideoCallSession:
         on_timeout: Callable[[], None] | None = None,
         on_ring: Callable[[dict], None] | None = None,
         device_model: str = "",
+        on_signal: Callable[[str], None] | None = None,
     ) -> None:
+        self._on_signal = on_signal
         self._client = client
         # server-info "model". The 6741W (MSVF) needs a slightly different outbound
         # call (issue #49, docs/PROTOCOL.md §10): no HANGUP/ZERO before peer/accept,
@@ -765,9 +781,13 @@ class VideoCallSession:
         """
         incoming, self._incoming_call = self._incoming_call, None
         if incoming and self._client.connected:
-            with contextlib.suppress(Exception):
+            try:
                 async with asyncio.timeout(1):
                     await incoming.finish()
+            except Exception:
+                incoming.observe("release_failed")
+        elif incoming:
+            incoming.observe("release_disconnected")
         self._active = False
         if self._release_observer is not None and self._client.video_start_response is self._release_observer:
             self._client.video_start_response = None
@@ -1467,7 +1487,7 @@ class VideoCallSession:
             if self._active and self._on_call_end:
                 self._on_call_end()
 
-        call = self._incoming_call = _Incoming6741Call(client, ctpp, invite, our_addr, entrance, ended)
+        call = self._incoming_call = _Incoming6741Call(client, ctpp, invite, our_addr, entrance, ended, self._on_signal)
         await call.send(flags=0)
         await call.send(call.body)
         await call.send(bytes.fromhex("0003490027000000"))

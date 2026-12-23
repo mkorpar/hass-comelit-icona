@@ -13,9 +13,9 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
+from .const import DOMAIN
 from .coordinator import ComelitDataUpdateCoordinator
 from .entity import ComelitEntity
-from .const import DOMAIN
 
 # How long the "ringing" sensor stays on after a ring (no reliable call-end
 # is delivered on this firmware, so we auto-clear).
