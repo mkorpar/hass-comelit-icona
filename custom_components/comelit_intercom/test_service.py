@@ -8,6 +8,7 @@ see exactly which doors/actuators the bridge reports — without guessing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import homeassistant.helpers.config_validation as cv
@@ -20,7 +21,8 @@ from homeassistant.core import (
 )
 
 from .comelit_client import IconaBridgeClient
-from .const import DEFAULT_PORT, DOMAIN
+from .const import CONF_WEB_PASSWORD, DEFAULT_PORT, DOMAIN
+from .user_provisioning import check_pairing
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +40,41 @@ AUTH_SCHEMA = vol.Schema({**_BASE_SCHEMA, vol.Required("token"): cv.string})
 
 async def async_setup_test_service(hass: HomeAssistant) -> None:
     """Register the diagnostic services (once per HA instance)."""
+
+    async def handle_check_identity(call: ServiceCall) -> ServiceResponse:
+        """Check only the configured device and only on an admin's request."""
+        user_id = call.context.user_id
+        user = await hass.auth.async_get_user(user_id) if user_id else None
+        if not user or not user.is_admin:
+            return {"error": "admin_required"}
+        entry = hass.config_entries.async_get_entry(call.data["config_entry_id"])
+        if entry is None or entry.domain != DOMAIN:
+            return {"error": "invalid_entry"}
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            return {"error": "entry_not_loaded"}
+        password = entry.data.get(CONF_WEB_PASSWORD)
+        if not password or not coordinator.token:
+            return {"error": "missing_pairing_settings"}
+        if coordinator.stream.session_active or checking.locked():
+            return {"error": "busy"}
+        try:
+            async with checking:
+                result = await check_pairing(coordinator.host, password, coordinator.token)
+        except Exception as err:
+            _LOGGER.warning("Comelit identity check failed (%s)", type(err).__name__)
+            return {"error": "identity_check_failed"}
+        result["vip_subaddress"] = coordinator.vip_config.get("apt-subaddress")
+        return result
+
+    checking = asyncio.Lock()
+    hass.services.async_register(
+        DOMAIN,
+        "check_identity",
+        handle_check_identity,
+        schema=vol.Schema({vol.Required("config_entry_id"): cv.string}),
+        supports_response=SupportsResponse.ONLY,
+    )
 
     async def handle_test_connection(call: ServiceCall) -> ServiceResponse:
         """Open a raw TCP connection and report success/failure."""

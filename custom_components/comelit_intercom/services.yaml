@@ -98,3 +98,18 @@ ring_history:
         entity:
           domain: camera
           integration: comelit_intercom
+
+check_identity:
+  name: Check identity
+  description: >-
+    Compare the current pairing with the Home Assistant registrations on the
+    selected panel. This administrator action requests a fresh panel backup
+    and reads the user table in memory. It leaves all registrations unchanged.
+  fields:
+    config_entry_id:
+      name: Intercom
+      description: Choose the configured Comelit intercom to check.
+      required: true
+      selector:
+        config_entry:
+          integration: comelit_intercom
