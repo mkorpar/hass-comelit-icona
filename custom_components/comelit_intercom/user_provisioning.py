@@ -60,6 +60,56 @@ _COMMAND = 0xABCD
 _UAUT_TID = 7
 
 
+def pairing_summary(users: dict[str, dict], token: str) -> dict:
+    """Compare registrations in memory. Return no credentials or user details."""
+    matches = []
+    named = []
+    for slot, info in sorted(users.items()):
+        key = info["token"].casefold()
+        label = info["name"].replace("%20", " ").strip().casefold()
+        exact = label == HA_USER_NAME.casefold()
+        ha_label = exact or label.replace(" ", "") in {
+            "homeassistant", "ha", "hass", "hassio", "home-assistant"
+        }
+        active = bool(key) and key == token.casefold()
+        if not (active or ha_label):
+            continue
+        row = {
+            "slot": slot,
+            "wall_monitor": slot == "0.0",
+            "app": info["type"] == _USER_TYPE_APP,
+            "paired": bool(key),
+            "has_label": bool(label),
+            "has_email": bool(info["email"]),
+            "ha_label": ha_label,
+            "standard_ha_label": exact,
+            "matches_config": active,
+        }
+        if active:
+            matches.append(row)
+        if ha_label:
+            named.append(row)
+
+    return {
+        "configured_slots": matches,
+        "home_assistant_slots": named,
+        "panel_slot_present": "0.0" in users,
+    }
+
+
+async def check_pairing(host: str, password: str, token: str) -> dict:
+    """Read the panel's user table without provisioning, activation or reauth."""
+    url = f"http://{host}:{DEFAULT_WEB_PORT}"
+    timeout = aiohttp.ClientTimeout(total=25, connect=6)
+    async with asyncio.timeout(45), aiohttp.ClientSession(timeout=timeout) as session:
+        if not await _login(session, url, password):
+            return {"error": "login_failed"}
+        users = await _fetch_user_map(session, url)
+    if not users:
+        return {"error": "user_table_unavailable"}
+    return pairing_summary(users, token)
+
+
 async def provision_dedicated_user(
     host: str,
     password: str = DEFAULT_WEB_PASSWORD,
