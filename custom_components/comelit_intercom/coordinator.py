@@ -373,6 +373,15 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"Shared client auth failed (code {resp.get('response-code')})"
             )
 
+    def _record_registration(self, replies: tuple[tuple[int, int], ...]) -> None:
+        """Distinguish a running reader from an actual panel response."""
+        self.record_event(
+            "registration",
+            replies=len(replies),
+            ack=(0x1800, 0) in replies,
+            renewal=(0x1860, 0x10) in replies,
+        )
+
     async def _open_ctpp_channels(self, client: SharedIconaClient) -> int:
         """Open CTPP + CSPB and run the full CTPP init handshake.
 
@@ -386,7 +395,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ctpp = await client.open_channel("CTPP", ChannelType.CTPP, extra_data=our_addr)
         await client.open_channel("CSPB", ChannelType.CSPB)
         ts = int(time.time()) & 0xFFFFFFFF
-        await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
+        replies = await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
+        self._record_registration(replies)
         self._ctpp_init_ts = ts
         _LOGGER.info("Shared CTPP opened for VIP events (%s, ts=0x%08X)", our_addr, ts)
         return ts
@@ -667,7 +677,8 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.events_manager.async_detach_local()
 
         ts = int(time.time()) & 0xFFFFFFFF
-        await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
+        replies = await ctpp_init_sequence(client, ctpp, apt, sub, our_addr, ts)
+        self._record_registration(replies)
         self._ctpp_init_ts = ts
 
         # Re-attach on the freshly re-registered CTPP (uses the new init_ts).

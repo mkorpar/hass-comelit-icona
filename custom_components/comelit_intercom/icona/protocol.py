@@ -149,6 +149,14 @@ def is_json_body(body: bytes) -> bool:
 # --- Door open binary payloads ---
 
 
+def _ctpp_address(address: str) -> bytes:
+    """One fixed-width ViP address. A two-digit subaddress uses all 10 bytes."""
+    field = address.encode("ascii")
+    if len(field) > 10:
+        raise ValueError("ViP address exceeds 10 bytes")
+    return field.ljust(10, b"\x00")
+
+
 def encode_ctpp_init(apt_address: str, apt_subaddress: int, timestamp: int | None = None) -> bytes:
     """Encode the CTPP channel init message (Phase A of door open).
 
@@ -168,13 +176,12 @@ def encode_ctpp_init(apt_address: str, apt_subaddress: int, timestamp: int | Non
     # Mystery bytes — echoed back by device; PCAP shows varying values
     # but the device accepts any value here.
     buf += struct.pack("<H", (timestamp or 0x238BAC) & 0xFFFF)
-    buf += _null_terminated(addr_with_sub)
+    buf += _ctpp_address(addr_with_sub)
     buf += _CTPP_INIT_SEPARATOR
     buf += _CTPP_INIT_ZERO_PAD
     buf += _CTPP_ADDR_WILDCARD
-    buf += _null_terminated(addr_with_sub)
-    buf += _null_terminated(apt_address)
-    buf += b"\x00"
+    buf += _ctpp_address(addr_with_sub)
+    buf += _ctpp_address(apt_address)
     return bytes(buf)
 
 
@@ -432,15 +439,15 @@ def encode_call_response_ack(caller: str, callee: str, timestamp: int, prefix: i
     From PCAP: ACK messages (0x1800/0x1820 prefix) use a shorter format
     WITHOUT the flags field:
       [prefix LE16] [timestamp LE32] [action=0x0000 BE16]
-      [0xFFFFFFFF] [caller\\0] [callee\\0\\0]
+      [0xFFFFFFFF] [caller padded to 10] [callee padded to 10]
     """
     buf = bytearray()
     buf += struct.pack("<H", prefix)
     buf += struct.pack("<I", timestamp)
     buf += struct.pack(">H", 0x0000)  # action = 0
     buf += b"\xff\xff\xff\xff"
-    buf += _null_terminated(caller)
-    buf += callee.encode("ascii") + b"\x00\x00"
+    buf += _ctpp_address(caller)
+    buf += _ctpp_address(callee)
     return bytes(buf)
 
 
