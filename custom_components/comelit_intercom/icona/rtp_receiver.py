@@ -132,6 +132,7 @@ class RtpReceiver:
         self._keepalive_task: asyncio.Task | None = None
         self._audio_sender_task: asyncio.Task | None = None
         self._audio_sent_count: int = 0
+        self._mic_frames_sent = 0
 
         # Fires as soon as the first video NAL has been queued — callers can
         # await this to know that video is actually flowing before reporting
@@ -275,11 +276,11 @@ class RtpReceiver:
         _MAX_BACKLOG_BYTES = 4000  # 500 ms of mic audio kept; older samples are dropped
         deadline = time.monotonic()
         mic = bytearray()  # mic samples waiting to be sent, in 20 ms frames
-        mic_frames = 0  # frames taken from the backchannel (diagnostics)
         last_chunk = 0  # size of the last backchannel payload (diagnostics)
         icona_prefix = struct.pack("<BBHH2s", 0x00, 0x06, _BODY_LEN, device_rtpc_req_id, b"\x00\x00")
         try:
             while self._running:
+                has_mic = False
                 payload = _SILENCE
                 if self._backchannel_queue is not None:
                     while not self._backchannel_queue.empty():
@@ -291,7 +292,7 @@ class RtpReceiver:
                     if len(mic) >= 160:
                         payload = bytes(mic[:160])
                         del mic[:160]
-                        mic_frames += 1
+                        has_mic = True
                 rtp_header = struct.pack(
                     ">BBHII",
                     0x80,  # V=2, P=0, X=0, CC=0
@@ -304,15 +305,17 @@ class RtpReceiver:
                 if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0:
                     if self._tcp_audio_write(packet):
                         self._audio_sent_count += 1
+                        self._mic_frames_sent += int(has_mic)
                 elif self._transport:
                     self._transport.sendto(packet)
                     self._audio_sent_count += 1
+                    self._mic_frames_sent += int(has_mic)
                 seq += 1
                 if is_verbose_logging() and seq % 250 == 0:  # every 5 s
                     _LOGGER.debug(
                         "Talk-back: %d frames sent (%d from mic, last mic packet %d bytes) via %s",
                         self._audio_sent_count,
-                        mic_frames,
+                        self._mic_frames_sent,
                         last_chunk,
                         "TCP" if self._tcp_audio_write is not None and self._tcp_media_packet_count > 0 else "UDP",
                     )
@@ -321,6 +324,18 @@ class RtpReceiver:
                 await asyncio.sleep(max(0.0, deadline - time.monotonic()))
         except asyncio.CancelledError:
             pass
+
+    def media_counts(self) -> dict[str, int | bool]:
+        """Return transport counters, not samples. Total sent includes silence."""
+        return {
+            "video_keyframes": self._idr_count,
+            "audio_rx": self._audio_packet_count,
+            "audio_tx": self._audio_sent_count,
+            "microphone_tx": self._mic_frames_sent,
+            "sender_running": bool(self._audio_sender_task and not self._audio_sender_task.done()),
+            "tcp_rx": self._tcp_media_packet_count,
+            "udp_rx": self._udp_media_packet_count,
+        }
 
     @property
     def audio_sent_count(self) -> int:

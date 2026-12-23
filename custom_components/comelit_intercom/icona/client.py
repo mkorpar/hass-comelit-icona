@@ -101,9 +101,10 @@ class IconaBridgeClient:
             with contextlib.suppress(BaseException):
                 await asyncio.wait([task], timeout=2.0)
         if self._writer:
-            self._writer.close()
             with contextlib.suppress(OSError):
-                await self._writer.wait_closed()
+                self._writer.close()
+                async with asyncio.timeout(2):
+                    await self._writer.wait_closed()
             self._writer = None
         self._reader = None
         self._channels.clear()
@@ -120,7 +121,7 @@ class IconaBridgeClient:
         if not self._writer:
             raise ConnectionComelitError("Not connected")
         if is_verbose_logging():
-            _LOGGER.debug(f"Writing {len(data)} bytes: {data.hex(' ')}")
+            _LOGGER.debug("Writing %d bytes", len(data))
         self._writer.write(data)
         try:
             await self._writer.drain()
@@ -153,10 +154,7 @@ class IconaBridgeClient:
             )
         body = await self._reader.readexactly(body_length) if body_length > 0 else b""
         if is_verbose_logging():
-            if is_json_body(body):
-                _LOGGER.debug("Read JSON body (%d bytes): %s", len(body), body.decode("utf-8", errors="replace")[:500])
-            else:
-                _LOGGER.debug("Read binary body (%d bytes): %s", len(body), body.hex(" ")[:200])
+            _LOGGER.debug("Read %d bytes", len(body))
         return request_id, body
 
     def set_disconnect_callback(self, callback: Callable[[], None]) -> None:
@@ -325,7 +323,7 @@ class IconaBridgeClient:
             try:
                 msg = decode_json_body(body)
                 if is_verbose_logging():
-                    _LOGGER.debug("Unsolicited JSON on channel %d: %s", request_id, msg)
+                    _LOGGER.debug("Unsolicited JSON on channel %d", request_id)
                 if self._push_callback:
                     self._push_callback(msg)
             except Exception:

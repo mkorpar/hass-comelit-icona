@@ -8,10 +8,10 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_FACE_RECOGNITION, CONF_PUSH_TOKEN, CONF_TOKEN
+from .const import CONF_FACE_RECOGNITION, CONF_PUSH_TOKEN, CONF_TOKEN, CONF_WEB_PASSWORD
 from .coordinator import ComelitDataUpdateCoordinator
 
-TO_REDACT = {CONF_TOKEN, CONF_PUSH_TOKEN, "user-token", "device-token", "serial-code"}
+TO_REDACT = {CONF_TOKEN, CONF_WEB_PASSWORD, CONF_PUSH_TOKEN, "user-token", "device-token", "serial-code"}
 
 
 async def async_get_config_entry_diagnostics(
@@ -34,9 +34,13 @@ async def async_get_config_entry_diagnostics(
             "actuators": len((coordinator.data or {}).get("actuators", [])),
         },
         "last_update_success": coordinator.last_update_success,
+        "shared_connected": bool(coordinator.shared_client and coordinator.shared_client.connected),
+        "media": coordinator.stream.media_diagnostics(),
+        "recent_events": list(coordinator.recent_events),
         "events": {
             "enabled": mgr is not None,
             "source": mgr.source if mgr else "none",
+            "listener_running": bool(local and local.running),
             "local_state": getattr(local, "state", None) if local else None,
             "local_failures": getattr(local, "consecutive_failures", None)
             if local
