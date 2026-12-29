@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from contextvars import ContextVar
 from typing import Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
@@ -32,6 +33,8 @@ from .events import address_matches
 from .fcm_push import signal_doorbell, signal_snapshot
 
 _LOGGER = logging.getLogger(__name__)
+
+_PROBING_CAMERA: ContextVar[Camera | None] = ContextVar("probing_camera", default=None)
 
 # Serve the cached still for this long before pulling a fresh one.
 _SNAPSHOT_TTL = 8.0
@@ -140,12 +143,22 @@ class ComelitEntranceCamera(ComelitEntity, Camera):
             self._ring_event.set()
         self.async_write_ha_state()
 
+    async def async_refresh_providers(self, *, write_state: bool = True) -> None:
+        """HA probes stream_source before the panel connection may be ready."""
+        token = _PROBING_CAMERA.set(self)
+        try:
+            await super().async_refresh_providers(write_state=write_state)
+        finally:
+            _PROBING_CAMERA.reset(token)
+
     async def stream_source(self) -> str | None:
         """Return the local RTSP URL for live view (starts the call if needed).
 
         Note: Home Assistant's Camera base class calls ``stream_source`` — this
         method name must match exactly for live streaming to work.
         """
+        if _PROBING_CAMERA.get() is self:
+            return await self.coordinator.stream.async_probe_source()
         return await self.coordinator.stream.async_stream_source(self._entrance)
 
     async def async_camera_image(

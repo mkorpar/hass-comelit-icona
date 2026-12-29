@@ -57,6 +57,19 @@ class TestEntrance(unittest.IsolatedAsyncioTestCase):
         self.manager._arm_idle_monitor = Mock()
         self.addAsyncCleanup(self.manager._stop_session, "test")
 
+    async def test_probe_before_connection_does_not_call_panel(self):
+        self.manager._server = None
+        self.client.connected = False
+        server = Mock(start=AsyncMock(), rtsp_url="rtsp://127.0.0.1:1234/intercom")
+        with patch.object(video_stream, "LocalRtspServer", return_value=server):
+            self.assertEqual(await self.manager.async_probe_source(), server.rtsp_url)
+            self.client.connected = True
+            self.assertEqual(await self.manager.async_probe_source(), server.rtsp_url)
+        server.start.assert_awaited_once()
+        self.assertIsNone(self.manager._session)
+        self.client.open_channel.assert_not_awaited()
+        self.assertFalse(self.sent)
+
     async def start(self, preview=True):
         real_sleep = asyncio.sleep
 

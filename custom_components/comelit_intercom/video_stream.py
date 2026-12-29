@@ -92,6 +92,18 @@ class ComelitStreamManager:
     def _touch(self) -> None:
         self._last_use = self.hass.loop.time()
 
+    async def _ensure_server(self) -> LocalRtspServer:
+        if self._server is None:
+            server = LocalRtspServer()
+            await server.start()
+            self._server = server
+        return self._server
+
+    async def async_probe_source(self) -> str:
+        """Advertise the persistent local endpoint without taking a panel call."""
+        async with self._lock:
+            return (await self._ensure_server()).rtsp_url
+
     async def async_stream_source(self, entrance: str) -> str | None:
         """Ensure the shared call is running and return the RTSP URL."""
         async with self._lock:
@@ -143,10 +155,7 @@ class ComelitStreamManager:
 
     async def _ensure(self, entrance: str) -> None:
         """Start the RTSP server + shared call to *entrance* if not already up."""
-        if self._server is None:
-            self._server = LocalRtspServer()
-            await self._server.start()
-            _LOGGER.debug("RTSP server started at %s", self._server.rtsp_url)
+        await self._ensure_server()
 
         if (
             self._session is None
