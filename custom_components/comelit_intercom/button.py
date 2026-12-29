@@ -1,10 +1,4 @@
-"""Button platform for the Comelit intercom.
-
-Exposes an "Answer doorbell" button that starts two-way audio (TX) for an
-active inbound call. The inbound call itself is answered automatically when
-the device rings (see coordinator.async_start_inbound_video); pressing this
-button opens the microphone path so the visitor can hear us.
-"""
+"""Answer the active doorbell preview and start two-way audio."""
 
 from __future__ import annotations
 
@@ -13,6 +7,7 @@ import logging
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import ComelitDataUpdateCoordinator
@@ -46,5 +41,6 @@ class ComelitAnswerDoorbellButton(ComelitEntity, ButtonEntity):
         _LOGGER.info("Answering doorbell — starting audio")
         try:
             await self.coordinator.async_answer_inbound()
-        except Exception:  # noqa: BLE001
+        except Exception as err:
             _LOGGER.exception("Failed to answer doorbell")
+            raise HomeAssistantError("Could not answer the active entrance call") from err

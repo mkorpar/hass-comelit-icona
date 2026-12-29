@@ -304,6 +304,17 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug(
             "Inbound ring: entrance=%s ring_ts=0x%08X", entrance_addr, ring_ts
         )
+        # The 6741W sometimes omits the leading S on an incoming ring.
+        # Use the same canonical entrance as the camera and lock, otherwise
+        # opening the viewer would replace the preview with an outbound call.
+        if self.server_info.get("model") == "MSVF":
+            books = self.vip_config.get("user-parameters", {})
+            matches = [
+                ent["apt-address"] for ent in books.get("entrance-address-book", [])
+                if ent.get("apt-address") and ent["apt-address"] in (entrance_addr, "S" + entrance_addr)
+            ]
+            if len(matches) == 1:
+                entrance_addr = matches[0]
         self.entry.async_create_background_task(
             self.hass,
             self.async_start_inbound_video(entrance_addr, ring_ts),
@@ -350,13 +361,15 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # (staying connected for two-way audio), release the call — but not
             # if someone opened a live view in the meantime (shared session).
             if not auto_answer:
-                await self.stream.async_release_after_snapshot(ring_at)
+                grace = 30.0 if self.server_info.get("model") == "MSVF" else 6.0
+                await self.stream.async_release_after_snapshot(ring_at, grace)
         except Exception:  # noqa: BLE001
             _LOGGER.warning("Inbound video answer failed", exc_info=True)
 
     async def async_answer_inbound(self) -> None:
         """Start two-way audio for the active inbound call (answer button)."""
-        await self.stream.async_answer_inbound()
+        if not await self.stream.async_answer_inbound():
+            raise RuntimeError("No current entrance invitation to answer")
 
     async def async_start_shared(self) -> None:
         """Connect + authenticate the shared client and open/init CTPP once.
@@ -867,6 +880,11 @@ class ComelitDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         door = next((d for d in doors if d.get("name") == door_name), None)
         if not door:
             raise Exception(f"Door '{door_name}' not found")
+
+        # Keep this outside the idle-door fallback. Never repeat an uncertain release.
+        if self.server_info.get("model") == "MSVF" and self._is_peer_door(door):
+            if await self.stream.async_unlock_active(door):
+                return
 
         # Peer/TAP doors (1456S/6741W): prefer the shared held CTPP so we don't
         # open a second, short-lived CTPP registration (issue #64). Fall back to

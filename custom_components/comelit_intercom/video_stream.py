@@ -75,6 +75,7 @@ class ComelitStreamManager:
         self._server: LocalRtspServer | None = None
         self._session: VideoCallSession | None = None
         self._entrance: str | None = None
+        self._inbound: VideoCallSession | None = None
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
         self._last_use = 0.0
@@ -126,6 +127,9 @@ class ComelitStreamManager:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Snapshot decode failed: %s", err)
                 jpeg = None
+            if jpeg is None and self._session is self._inbound and self._inbound is not None:
+                # A missing still must not destroy the invitation or its audio.
+                return None
             if jpeg is None:
                 # No fresh frame → the call likely died; drop it so the next
                 # request starts a clean one instead of returning a frozen frame.
@@ -277,7 +281,7 @@ class ComelitStreamManager:
                         with contextlib.suppress(Exception):
                             await events.async_resume_local()
                     return False
-                self._session = session
+                self._session = self._inbound = session
 
             self._server.mark_ready()
             self._entrance = entrance
@@ -291,13 +295,37 @@ class ComelitStreamManager:
             return True
 
     async def async_answer_inbound(self) -> bool:
-        """Start two-way audio (TX) for the active inbound call."""
-        session = self._session
-        if session is None or not session.active:
-            _LOGGER.debug("answer_inbound: no active inbound session")
-            return False
-        session.answer_inbound()
-        return True
+        """Promote only a live inbound session, never start a second call."""
+        async with self._lock:
+            session = self._session
+            if session is None or session is not self._inbound or not session.active:
+                return False
+            try:
+                async with self._coordinator.ctpp_lock:
+                    await session.accept_preview()
+            except (Exception, asyncio.CancelledError):
+                await self._stop_session("answer failed")
+                raise
+            self._touch()
+            _LOGGER.info("Entrance audio channel ready")
+            return True
+
+    async def async_unlock_active(self, door: dict) -> bool:
+        """Route only the current entrance through its live video channel."""
+        async with self._lock:
+            session = self._session
+            entrance = door.get("apt-address")
+            if session is None or not session.active or not entrance or entrance != self._entrance:
+                return False
+            vip = self._vip()
+            base = vip["apt-address"]
+            own = f"{base}{vip['apt-subaddress']}"
+            async with self._coordinator.ctpp_lock:
+                await session.async_open_door_on_ctpp(
+                    own, entrance, int(door["output-index"]),
+                    apt_addr=base if session is self._inbound else entrance,
+                )
+            return True
 
     async def async_grab_snapshot(self) -> bytes | None:
         """Grab one JPEG from the currently-active session's receiver.
@@ -331,7 +359,8 @@ class ComelitStreamManager:
         viewer that attaches at the last moment.
         """
         loop = self.hass.loop
-        deadline = loop.time() + grace
+        preview = self._session
+        deadline = (ring_at if self._coordinator.server_info.get("model") == "MSVF" else loop.time()) + grace
         while loop.time() < deadline:
             server = self._server
             if (server is not None and server.client_count > 0) or (
@@ -345,7 +374,8 @@ class ComelitStreamManager:
                 return
             if self._last_stream_request > ring_at:
                 return
-            await self._stop_session("on-ring snapshot done")
+            if preview is self._session and preview is not None and preview.awaiting_answer:
+                await self._stop_session("on-ring snapshot done")
 
     async def _stop_session(self, reason: str = "", resume_listener: bool = True) -> None:
         if self._session is not None:
@@ -354,6 +384,7 @@ class ComelitStreamManager:
                 await self._session.stop()
             self._session = None
         self._entrance = None
+        self._inbound = None
         if self._server is not None:
             self._server.mark_not_ready()
         # Hand the CTPP channel back to the doorbell listener. Skipped on
